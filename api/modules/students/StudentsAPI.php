@@ -2472,23 +2472,18 @@ private function getCurrentStudentTransport(int $studentId): array
             $parentData['email'] = $cleanedRelEmail;
         }
 
-        // Robust parent lookup: match existing person+parent by phone or email
-        $parentId = null;
-        if (!empty($parentData['phone_1']) || !empty($parentData['phone_2']) || !empty($parentData['email'])) {
-            $stmt = $this->db->prepare("
-                SELECT p.id
-                FROM parents p
-                JOIN persons pp ON pp.id = p.person_id
-                WHERE pp.phone = ? OR pp.phone = ? OR (pp.email IS NOT NULL AND pp.email = ?)
-                LIMIT 1
-            ");
-            $stmt->execute([
-                $parentData['phone_1'] ?? null,
-                $parentData['phone_2'] ?? null,
-                $parentData['email'] ?? null
-            ]);
-            $parentId = $stmt->fetchColumn() ?: null;
-        }
+        // One person is one parent record (ParentIdentityService). A phone
+        // match alone is not the same person: a mother entered with the
+        // father's phone used to be merged into him (his name overwritten and
+        // the child attached to him). Same phone + same or misspelled name =
+        // this parent; same phone + another name = a new parent who joins the
+        // household of that phone.
+        $parentId = (new \App\API\Services\ParentIdentityService($this->db))->find(
+            [$parentData['phone_1'] ?? null, $parentData['phone_2'] ?? null],
+            (string) ($parentData['first_name'] ?? ''),
+            (string) ($parentData['last_name'] ?? ''),
+            $parentData['email'] ?? null
+        );
 
         if ($parentId) {
             // Update person-level details on the matched parent
@@ -7527,43 +7522,12 @@ private function getCurrentStudentTransport(int $studentId): array
         $phone2 = trim((string) ($parentData['phone_2'] ?? ''));
         $parentFirstName = trim((string) ($parentData['first_name'] ?? ''));
         $parentLastName = trim((string) ($parentData['last_name'] ?? ''));
-        if (($phone !== '' || $phone2 !== '') && $parentFirstName !== '' && $parentLastName !== '') {
-            $stmt = $this->db->prepare("
-                SELECT p.id
-                FROM parents p
-                JOIN persons pp ON pp.id = p.person_id
-                WHERE (
-                        (? <> '' AND pp.phone = ?)
-                     OR (? <> '' AND pp.phone = ?)
-                     OR (? <> '' AND EXISTS (SELECT 1 FROM person_contact_points pcp
-                                              WHERE pcp.person_id = pp.id AND pcp.channel = 'phone'
-                                                AND pcp.contact_value = ?))
-                     OR (? <> '' AND EXISTS (SELECT 1 FROM person_contact_points pcp
-                                              WHERE pcp.person_id = pp.id AND pcp.channel = 'phone'
-                                                AND pcp.contact_value = ?))
-                      )
-                  AND LOWER(TRIM(pp.first_name)) = LOWER(?)
-                  AND LOWER(TRIM(pp.last_name)) = LOWER(?)
-                LIMIT 1
-            ");
-            $stmt->execute([
-                $phone, PhoneNumberNormalizer::normalize($phone) ?? '',
-                $phone2, PhoneNumberNormalizer::normalize($phone2) ?? '',
-                $phone, PhoneNumberNormalizer::normalize($phone) ?? '',
-                $phone2, PhoneNumberNormalizer::normalize($phone2) ?? '',
-                $parentFirstName, $parentLastName,
-            ]);
-            $parentId = (int) ($stmt->fetchColumn() ?: 0);
-        }
-
-        if (!$parentId && $email !== '') {
-            $stmt = $this->db->prepare("
-                SELECT p.id FROM parents p JOIN persons pp ON pp.id = p.person_id
-                WHERE LOWER(pp.email) = LOWER(?) LIMIT 1
-            ");
-            $stmt->execute([$email]);
-            $parentId = (int) ($stmt->fetchColumn() ?: 0);
-        }
+        // One person is one parent record (ParentIdentityService): the phone
+        // decides the family, the name decides the person, so a spelling
+        // variant reuses the parent and a different person on the same phone
+        // is a separate parent of that household.
+        $parentId = (int) ((new \App\API\Services\ParentIdentityService($this->db))
+            ->find([$phone, $phone2], $parentFirstName, $parentLastName, $email) ?? 0);
 
         // Create new parent if not found
         if (!$parentId) {

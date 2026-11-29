@@ -135,7 +135,7 @@ const FamilyGroupsController = {
         <td>${h.parents.map((p) => `<div>${this.esc(p.name || "Parent")}${p.account_holder ? ' <span class="badge text-bg-light border">account</span>' : ""}
           <small class="text-muted">${this.esc(p.phones.map((x) => this.local(x)).join(", ") || "no phone")}</small></div>`).join("")}</td>
         <td>${h.learners.length ? h.learners.map((l) => `<div>${this.esc(l.name)} <small class="text-muted">${this.esc(l.admission_no)}</small></div>`).join("") : '<span class="text-muted">none</span>'}</td>
-        <td>${h.portal_enabled ? '<span class="badge text-bg-success">On</span>' : '<span class="badge text-bg-secondary">Off</span>'}</td>
+        <td>${!h.portal_enabled ? '<span class="badge text-bg-secondary">Off</span>' : h.has_account ? '<span class="badge text-bg-success">On</span>' : '<span class="badge text-bg-success">On</span> <span class="small text-muted d-block">no password yet</span>'}</td>
         <td class="d-print-none"><button type="button" class="btn btn-sm btn-outline-success" data-manage="${h.id}"><i class="bi bi-gear me-1"></i>Manage</button></td>
       </tr>`).join("");
   },
@@ -153,7 +153,7 @@ const FamilyGroupsController = {
         h.parents.map((p) => p.phones.map((x) => this.local(x)).join(" / ")).join("; "),
         h.learners.map((l) => l.name).join("; "),
         h.learners.map((l) => l.admission_no).join("; "),
-        h.portal_enabled ? "On" : "Off",
+        !h.portal_enabled ? "Off" : h.has_account ? "On" : "On (no password yet)",
       ].map(cell).join(","));
     });
     window.KingswayFileLifecycle.exportText(lines.join("\n"), "family_households.csv", "text/csv;charset=utf-8;");

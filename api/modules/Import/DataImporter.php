@@ -1198,12 +1198,16 @@ class DataImporter
 
         [$first, $last] = $this->splitName($name ?: 'Guardian');
 
-        // Find existing parent by phone/email first
+        // One person is one parent record: the phone decides the family, the
+        // name decides the person (ParentIdentityService). Matching any person
+        // by phone alone merged a mother into the father holding the phone.
         $personId = null;
-        if ($phone || $email) {
-            $stmt = $this->db->prepare('SELECT id FROM persons WHERE (phone = :p OR email = :e) LIMIT 1');
-            $stmt->execute([':p' => $phone, ':e' => $email]);
-            $personId = $stmt->fetchColumn();
+        $existingParent = (new \App\API\Services\ParentIdentityService($this->db))
+            ->find([$phone], (string) $first, (string) $last, $email);
+        if ($existingParent !== null) {
+            $stmt = $this->db->prepare('SELECT person_id FROM parents WHERE id = ?');
+            $stmt->execute([$existingParent]);
+            $personId = $stmt->fetchColumn() ?: null;
         }
         if (!$personId) {
             $stmt = $this->db->prepare(
