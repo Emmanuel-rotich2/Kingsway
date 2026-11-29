@@ -20,12 +20,12 @@
                     <p class="text-muted mb-0">Manage parent/guardian information and communications</p>
                 </div>
                 <div class="btn-group">
-                    <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#addParentModal">
+                    <button class="btn btn-primary" type="button" id="addParent">
                         <i class="bi bi-plus-lg me-1"></i> Add Parent
                     </button>
-                    <button class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#bulkMessageModal">
+                    <a class="btn btn-outline-primary" href="home.php?route=manage_sms">
                         <i class="bi bi-envelope me-1"></i> Send Message
-                    </button>
+                    </a>
                 </div>
             </div>
         </div>

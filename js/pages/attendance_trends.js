@@ -251,6 +251,7 @@ const AttendanceTrendsController = (() => {
     function showNotification(message, type) { window.showNotification(message, type); }
     return { init, refresh: loadData, exportCSV };
 })();
-document.addEventListener('DOMContentLoaded', () => AttendanceTrendsController.init());
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => AttendanceTrendsController.init());
+else AttendanceTrendsController.init();
 
 window.AttendanceTrendsController = AttendanceTrendsController;

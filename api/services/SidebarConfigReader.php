@@ -1026,6 +1026,10 @@ class SidebarConfigReader
             'manage_website' => 'Web Management',
             'detailed_payslip' => 'My HR',
             'my_attendance' => 'My HR',
+            // Every staff member raises and follows tickets and reports
+            // indiscipline from the same place, whatever their role.
+            'incident_tickets' => 'My HR',
+            'report_indiscipline' => 'My HR',
         ];
         foreach ($routeModules as $prefix => $module) {
             if ($route === $prefix || strpos($route, $prefix) === 0) return $module;
@@ -1114,5 +1118,46 @@ class SidebarConfigReader
             if (str_contains($parentLabel, $keyword)) return $module;
         }
         return 'Operations';
+    }
+
+    /**
+     * "My Family" is for staff who are also parents of current learners. For
+     * everyone else it led to an error, so it is removed from their menu.
+     * Keyed reads: the user's person, their parent record, and one active child.
+     */
+    public static function forUser(array $items, int $userId): array
+    {
+        if ($userId <= 0 || self::hasChildrenInSchool($userId)) return $items;
+        $strip = static function (array $list) use (&$strip): array {
+            $out = [];
+            foreach ($list as $item) {
+                if (($item['url'] ?? null) === 'my_family') continue;
+                if (!empty($item['subitems'])) $item['subitems'] = $strip($item['subitems']);
+                $out[] = $item;
+            }
+            return $out;
+        };
+        return $strip($items);
+    }
+
+    private static function hasChildrenInSchool(int $userId): bool
+    {
+        try {
+            $db = \App\Database\Database::getInstance()->getConnection();
+            $u = $db->prepare("SELECT person_id FROM users WHERE id = ? AND status = 'active'");
+            $u->execute([$userId]);
+            $personId = (int) $u->fetchColumn();
+            if (!$personId) return false;
+            $p = $db->prepare("SELECT id FROM parents WHERE person_id = ? AND status = 'active' LIMIT 1");
+            $p->execute([$personId]);
+            $parentId = (int) $p->fetchColumn();
+            if (!$parentId) return false;
+            $c = $db->prepare("SELECT 1 FROM student_parents sp WHERE sp.parent_id = ?
+                                 AND EXISTS (SELECT 1 FROM students s WHERE s.id = sp.student_id AND s.status IN ('active','enrolled')) LIMIT 1");
+            $c->execute([$parentId]);
+            return (bool) $c->fetchColumn();
+        } catch (\Throwable $e) {
+            return true; // never hide a working link because of a lookup failure
+        }
     }
 }

@@ -69,14 +69,21 @@
                 if (!sources?.items || !sources?.categories || !sources?.locations) {
                     throw new Error("Node returned an incomplete inventory overview");
                 }
+                // General school inventory only. Food (Cateress, Food Store) and
+                // uniforms (Uniform Store) have their own stores and never mix here.
+                const allCategories = sources.categories.categories || sources.categories.items || [];
+                const separateStore = new Set(allCategories
+                    .filter(c => ["food", "uniform"].includes(String(c.store || "").toLowerCase()))
+                    .map(c => String(c.id ?? c.category_id)));
                 allItems = (sources.items.items || [])
                     .filter(item => !item.status || String(item.status).toLowerCase() === "active")
+                    .filter(item => !separateStore.has(String(item.category_id ?? "")))
                     .map(normalizeItem);
                 this._lowStockCount = (sources.lowStock?.items || []).length;
                 this._totalValue = sources.valuation?.grand_total ?? sources.valuation?.total_value ?? 0;
                 this._pendingRequisitions = (sources.requisitions?.items || [])
                     .filter(requisition => requisition.status === "pending").length;
-                this.populateCategories(sources.categories.categories || sources.categories.items || []);
+                this.populateCategories(allCategories.filter(c => !separateStore.has(String(c.id ?? c.category_id))));
                 this.populateLocations(sources.locations.locations || sources.locations.items || []);
                 this.applyFilters();
                 this.renderStats();

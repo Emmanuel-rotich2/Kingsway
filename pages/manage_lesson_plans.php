@@ -95,7 +95,7 @@
             Lesson plans are classroom delivery blueprints, drafted by the assistant and reviewed by the teacher. Schemes of work are kept separately for the MoE.
         </small>
     </div>
-    <button class="btn btn-light btn-sm" id="btnCreateLessonPlan" data-bs-toggle="modal" data-bs-target="#addLessonPlanModal" data-permission="lesson_plans_create" data-year-write>
+    <button class="btn btn-light btn-sm" id="btnCreateLessonPlan" type="button" data-permission="lesson_plans_create" data-year-write>
         <i class="bi bi-plus-circle me-1"></i>Create Lesson Plan
     </button>
 </div>

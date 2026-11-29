@@ -49,7 +49,7 @@
 
         applyPermissions() {
             const auth = window.AuthContext;
-            const canCreate = auth?.hasAnyPermission?.(['staff_discipline_create', 'staff_discipline_manage']);
+            const canCreate = this.hasAny();
             if (this.dom.addStaffDisciplineBtn) this.dom.addStaffDisciplineBtn.hidden = !canCreate;
             if (this.dom.staffDisciplineExportBtn && auth?.canExport) {
                 this.dom.staffDisciplineExportBtn.hidden = !auth.canExport('staff_discipline');
@@ -68,6 +68,7 @@
             try {
                 const result = await this.request('/staff-discipline/context');
                 this.context = result || this.context;
+                this.applyPermissions();
                 this.populateDepartments();
                 this.populateStaff();
             } catch (error) {
@@ -267,8 +268,10 @@
             return `<button type="button" class="btn btn-outline-secondary" data-action="${action}" data-case-id="${Number(id)}">${this.escape(label)}</button>`;
         },
 
-        hasAny(codes) {
-            return window.AuthContext?.hasAnyPermission?.(codes) || false;
+        // Changing a case is the Deputy Head (Discipline)'s alone; the server
+        // says so in the context (can_manage) and enforces it on every call.
+        hasAny() {
+            return Boolean(this.context?.can_manage);
         },
 
         severityClass(value) {

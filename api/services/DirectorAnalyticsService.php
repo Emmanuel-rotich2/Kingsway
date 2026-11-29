@@ -836,22 +836,19 @@ class DirectorAnalyticsService
             'summary' => []
         ];
 
-        // 1. 30-day attendance trend for charts
-        $query = "
-            SELECT 
-                DATE_FORMAT(date, '%Y-%m-%d') as date,
-                COUNT(*) as total,
-                SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) as present_count,
-                SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) as absent_count,
-                SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) as late_count,
-                ROUND((SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) / COUNT(*)) * 100, 1) as attendance_rate
-            FROM student_attendance 
-            WHERE date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-            GROUP BY date
-            ORDER BY date
-        ";
-        $stmt = $this->db->query($query);
-        $result['data'] = $stmt->fetchAll();
+        // 1. 30-day attendance trend: each learner once a day, class registers
+        // only, late counts as attended (AttendanceMetrics).
+        $M = \App\API\Modules\attendance\AttendanceMetrics::class;
+        $stmt = $this->db->query(
+            "SELECT DATE_FORMAT(d.date, '%Y-%m-%d') AS date, " . $M::dayColumns('d') . "
+               FROM " . $M::studentDays("sa.date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)") . " d
+              GROUP BY d.date ORDER BY d.date"
+        );
+        $result['data'] = array_map(static function ($r) use ($M) {
+            $f = $M::figures($r);
+            return ['date' => $r['date'], 'total' => $f['total_days'], 'present_count' => $f['present_days'], 'late_count' => $f['late_days'],
+                    'excused_count' => $f['excused_days'], 'absent_count' => $f['absent_days'], 'attendance_rate' => $f['attendance_rate']];
+        }, $stmt->fetchAll(\PDO::FETCH_ASSOC));
 
         // 2. Students absent today
         $query = "
@@ -864,17 +861,22 @@ class DirectorAnalyticsService
                     WHEN st.name IS NULL THEN COALESCE(c.name, 'Unknown')
                     ELSE CONCAT(c.name, ' - ', st.name)
                 END as class,
-                'Not provided' as reason
+                CASE WHEN MAX(sa.absence_reason = 'permission' OR sa.permission_id IS NOT NULL) = 1 THEN 'With permission' ELSE 'No reason given' END as reason
             FROM " . ReadReplicaService::qualifiedRef("student_attendance") . " sa
             JOIN " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " sae ON sae.id = sa.student_academic_enrollment_id
             JOIN " . ReadReplicaService::qualifiedRef("students") . " s ON s.id = sae.student_id
             JOIN " . ReadReplicaService::qualifiedRef("person_directory") . " p ON p.person_id = s.person_id
-            LEFT JOIN academic_year_class_streams aycs ON aycs.id = sae.academic_year_class_stream_id
+            LEFT JOIN " . ReadReplicaService::qualifiedRef("academic_year_class_streams") . " aycs ON aycs.id = sae.academic_year_class_stream_id
             LEFT JOIN " . ReadReplicaService::qualifiedRef("academic_year_classes") . " ayc ON aycs.academic_year_class_id = ayc.id
             LEFT JOIN " . ReadReplicaService::qualifiedRef("classes") . " c ON ayc.class_id = c.id
             LEFT JOIN " . ReadReplicaService::qualifiedRef("streams") . " st ON aycs.stream_id = st.id
             WHERE sa.date = CURDATE()
               AND sa.status = 'absent'
+              AND COALESCE(sa.register_type, 'class') = 'class'
+              AND NOT EXISTS (SELECT 1 FROM " . ReadReplicaService::qualifiedRef("student_attendance") . " sp
+                               WHERE sp.student_academic_enrollment_id = sa.student_academic_enrollment_id AND sp.date = sa.date
+                                 AND sp.status IN ('present','late') AND COALESCE(sp.register_type, 'class') = 'class')
+            GROUP BY s.id, s.admission_no, p.first_name, p.last_name, c.name, st.name
             ORDER BY c.name, p.first_name
         ";
         $stmt = $this->db->query($query);
@@ -902,38 +904,26 @@ class DirectorAnalyticsService
 
         // 4. Summary statistics
 
-        // Today's student attendance summary
-        $query = "
-            SELECT 
-                COUNT(*) as total,
-                SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) as present,
-                SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) as absent,
-                SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) as late
-            FROM student_attendance
-            WHERE date = CURDATE()
-        ";
-        $stmt = $this->db->query($query);
-        $studentSummary = $stmt->fetch();
-
-        // Today's staff attendance summary
-        $query = "
-            SELECT 
-                COUNT(*) as total,
-                SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) as present,
-                SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) as absent,
-                SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) as late
-            FROM staff_attendance
-            WHERE date = CURDATE()
-        ";
-        $stmt = $this->db->query($query);
-        $staffSummary = $stmt->fetch();
+        // Today's learners (each once, class registers) and staff (each once).
+        $stmt = $this->db->query("SELECT " . $M::dayColumns('d') . " FROM " . $M::studentDays("sa.date = CURDATE()") . " d");
+        $f = $M::figures($stmt->fetch(\PDO::FETCH_ASSOC));
+        $studentSummary = ['total' => $f['total_days'], 'present' => $f['present_days'], 'late' => $f['late_days'], 'absent' => $f['absent_days'] + $f['excused_days'], 'rate' => $f['attendance_rate']];
+        $stmt = $this->db->query(
+            "SELECT COUNT(DISTINCT staff_id) AS total,
+                    COUNT(DISTINCT CASE WHEN status = 'present' THEN staff_id END) AS present,
+                    COUNT(DISTINCT CASE WHEN status = 'late' THEN staff_id END) AS late,
+                    COUNT(DISTINCT CASE WHEN status = 'absent' THEN staff_id END) AS absent
+               FROM staff_attendance WHERE date = CURDATE()"
+        );
+        $staffSummary = $stmt->fetch(\PDO::FETCH_ASSOC);
 
         $result['summary'] = [
             'students' => [
                 'total_marked' => (int) ($studentSummary['total'] ?? 0),
                 'present' => (int) ($studentSummary['present'] ?? 0),
                 'absent' => (int) ($studentSummary['absent'] ?? 0),
-                'late' => (int) ($studentSummary['late'] ?? 0)
+                'late' => (int) ($studentSummary['late'] ?? 0),
+                'attendance_rate' => (float) ($studentSummary['rate'] ?? 0)
             ],
             'staff' => [
                 'total_marked' => (int) ($staffSummary['total'] ?? 0),

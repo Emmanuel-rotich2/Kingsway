@@ -1772,7 +1772,7 @@ class UsersAPI extends BaseAPI
         // Sidebar is built from config/role_sidebars.php (the single source of
         // truth) via SidebarConfigReader, identical to the login/refresh path.
         // This keeps the profile sidebar in lockstep with the login sidebar.
-        $items = \App\API\Services\SidebarConfigReader::forRoles($roleIds);
+        $items = \App\API\Services\SidebarConfigReader::forUser(\App\API\Services\SidebarConfigReader::forRoles($roleIds), (int) $userId);
 
         return ['success' => true, 'data' => $items];
     }

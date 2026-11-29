@@ -233,7 +233,7 @@ class CateringController extends BaseController
             return $this->forbidden('The food store is kept by the food store manager.');
         }
         if ($write && !\App\API\Modules\inventory\FoodStoreService::canManage($roles)) {
-            return $this->forbidden('Only the food store manager and the school office change the food store.');
+            return $this->forbidden('Only the Cateress, the food store manager and the school office change the food store.');
         }
         $this->foodStore ??= new \App\API\Modules\inventory\FoodStoreService($this->db->getConnection());
         try {

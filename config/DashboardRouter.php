@@ -217,6 +217,7 @@ private const ROUTE_ROLES = [
     'health_reports' => [18],  // 1 role(s)
     'hod_talent_development_dashboard' => [21],  // 1 role(s)
     'improvement_areas' => [9],  // 1 role(s)
+    'incident_tickets' => [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 22 role(s)
     'intern_assigned_classes' => [9],  // 1 role(s)
     'intern_assigned_subjects' => [9],  // 1 role(s)
     'intern_schedule' => [9],  // 1 role(s)
@@ -225,7 +226,6 @@ private const ROUTE_ROLES = [
     'internal_product_details' => [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 22 role(s)
     'internal_products_catalog' => [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 22 role(s)
     'intervention_plans' => [24],  // 1 role(s)
-    'inventory_expenses' => [10],  // 1 role(s)
     'ip_whitelist_blacklist' => [2],  // 1 role(s)
     'job_inspector' => [2],  // 1 role(s)
     'kcb_disbursement_reconciliation' => [3, 4, 10],  // 3 role(s)
@@ -298,7 +298,6 @@ private const ROUTE_ROLES = [
     'my_cats' => [7, 8],  // 2 role(s)
     'my_classes_taught' => [8],  // 1 role(s)
     'my_family' => [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 22 role(s)
-    'my_incident_reports' => [4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 20 role(s)
     'my_mentor' => [9],  // 1 role(s)
     'my_routes' => [3, 4, 23],  // 3 role(s)
     'my_schemes_of_work' => [5, 7, 8],  // 3 role(s)
@@ -352,6 +351,7 @@ private const ROUTE_ROLES = [
     'report_fee_arrears_by_class' => [3, 4, 5, 10],  // 4 role(s)
     'report_fee_summary_by_class' => [3, 4, 5, 10],  // 4 role(s)
     'report_food_consumption_trend' => [3, 4, 5, 16, 32, 71],  // 6 role(s)
+    'report_indiscipline' => [3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 21 role(s)
     'report_inventory_stock_levels' => [3, 4, 5, 14],  // 4 role(s)
     'report_staff_attendance_rate' => [3, 4, 5, 6],  // 4 role(s)
     'report_system_audit_summary' => [2, 3],  // 2 role(s)
@@ -381,6 +381,7 @@ private const ROUTE_ROLES = [
     'sports' => [3, 21],  // 2 role(s)
     'staff_appointments' => [3, 4, 5, 6, 63],  // 5 role(s)
     'staff_attendance' => [3, 4, 5, 63],  // 4 role(s)
+    'staff_discipline' => [3, 4, 5, 63],  // 4 role(s)
     'staff_id_cards' => [4],  // 1 role(s)
     'staff_leave' => [3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 21 role(s)
     'staff_my_admission' => [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 21, 23, 24, 32, 33, 34, 63, 64, 71, 72],  // 22 role(s)
@@ -462,6 +463,10 @@ private const ROUTE_ROLES = [
     'year_calendar' => [3, 4],  // 2 role(s)
     'year_rollover' => [4],  // 1 role(s)
 ];
+
+
+
+
 
 
 

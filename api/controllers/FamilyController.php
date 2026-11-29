@@ -9,7 +9,7 @@ use App\Database\Database;
 /** Staff-session family workspace for staff members who are also parents. */
 final class FamilyController extends BaseController
 {
-    private ParentPortalManager $parent;
+    private ?ParentPortalManager $parent = null;
 
     public function __construct()
     {
@@ -19,12 +19,23 @@ final class FamilyController extends BaseController
         $parentId = ParentPortalManager::parentIdForUserId(
             Database::getInstance()->getConnection(), $userId
         );
-        if(!$parentId) throw new \RuntimeException('This staff account is not linked to an active parent profile.',403);
-        $_SERVER['auth_user']['parent_id'] = $parentId;
-        $this->parent=$this->contract('App\API\Modules\parent\ParentPortalManager');
+        $this->linked = $parentId > 0;
+        if ($this->linked) {
+            $_SERVER['auth_user']['parent_id'] = $parentId;
+            $this->parent=$this->contract('App\API\Modules\parent\ParentPortalManager');
+        }
     }
 
-    private function call(string $method, array $args=[]): array { return $this->handleApiResponse($this->parent->{$method}(...$args)); }
+    private bool $linked = false;
+
+    private function call(string $method, array $args=[]): array
+    {
+        // Staff who are not parents of a learner get a clear answer, not an error.
+        if (!$this->linked) {
+            return $this->respond(['linked' => false], 'Your staff account is not linked to any learner in the school. If your child is enrolled here, ask the school office to link your parent profile.', 403, false);
+        }
+        return $this->handleApiResponse($this->parent->{$method}(...$args));
+    }
     public function getDashboard($id=null,$data=[],$segments=[]){return $this->call('getDashboard');}
     public function getAdmissionApplications($id=null,$data=[],$segments=[]){return $this->call('getAdmissionApplications');}
     public function getCommunity($id=null,$data=[],$segments=[]){return $this->call('getCommunity');}

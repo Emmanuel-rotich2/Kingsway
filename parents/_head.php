@@ -40,6 +40,7 @@ $parentSections = [
     'activities' => ['label' => 'Clubs & Activities', 'href' => 'activities', 'icon' => 'bi bi-trophy-fill'],
     'attendance' => ['label' => 'Attendance',   'href' => 'attendance', 'icon' => 'bi bi-calendar-check-fill'],
     'messages'   => ['label' => 'Messages',     'href' => 'messages',   'icon' => 'bi bi-chat-dots-fill'],
+    'tickets'    => ['label' => 'Help & Tickets', 'href' => 'tickets',  'icon' => 'bi bi-ticket-detailed'],
     'documents'  => ['label' => 'Documents & Reports', 'href' => 'documents', 'icon' => 'bi bi-folder2-open'],
     'downloads'  => ['label' => 'Downloads',            'href' => 'downloads',  'icon' => 'bi bi-download'],
     'fees'       => ['label' => 'Fees & Payments',     'href' => 'fees', 'icon' => 'bi bi-receipt-cutoff'],
@@ -51,7 +52,7 @@ $parentNavGroups = [
     'overview'    => ['label' => 'Overview',       'icon' => 'bi bi-grid-1x2-fill',   'items' => ['dashboard', 'applications']],
     'learning'    => ['label' => 'Learning',       'icon' => 'bi bi-mortarboard-fill', 'items' => ['children','results','learning','attendance']],
     'school-life' => ['label' => 'School Life',    'icon' => 'bi bi-stars',            'items' => ['updates','health','activities','community']],
-    'contact'     => ['label' => 'Contact & Files','icon' => 'bi bi-chat-dots-fill',   'items' => ['messages','documents','downloads']],
+    'contact'     => ['label' => 'Contact & Files','icon' => 'bi bi-chat-dots-fill',   'items' => ['messages','tickets','documents','downloads']],
     'finance'     => ['label' => 'Finance',        'icon' => 'bi bi-receipt-cutoff',   'items' => ['fees','transport']],
     'account'     => ['label' => 'My Account',     'icon' => 'bi bi-gear-fill',        'items' => ['account']],
 ];

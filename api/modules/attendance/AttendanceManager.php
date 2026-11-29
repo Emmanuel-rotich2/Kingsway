@@ -431,6 +431,40 @@ class AttendanceManager extends BaseAPI
      * remain an administrative workflow; changing the browser date cannot
      * bypass this API guard.
      */
+    /**
+     * The learner's enrollment in this stream on this date, read from the
+     * primary (a learner admitted this morning is not yet in the read model,
+     * and was silently skipped). Keyed reads, no joins.
+     */
+    private function enrollmentFor(int $studentId, int $streamId, string $date): ?int
+    {
+        $e = $this->db->prepare("SELECT id, enrolled_on FROM student_academic_enrollments
+                                  WHERE student_id = ? AND academic_year_class_stream_id = ? AND enrollment_status = 'active' LIMIT 1");
+        $e->execute([$studentId, $streamId]);
+        $en = $e->fetch(PDO::FETCH_ASSOC);
+        if (!$en) return null;
+        $st = $this->db->prepare('SELECT entry_source, application_id FROM students WHERE id = ?');
+        $st->execute([$studentId]);
+        $learner = $st->fetch(PDO::FETCH_ASSOC) ?: [];
+        $since = null;
+        if (($learner['entry_source'] ?? null) === 'admission' && !empty($learner['application_id'])) {
+            $a = $this->db->prepare('SELECT enrolled_at FROM admission_applications WHERE id = ?');
+            $a->execute([(int) $learner['application_id']]);
+            $since = $a->fetchColumn() ?: null;
+        } else {
+            $since = $en['enrolled_on'] ?: null;
+        }
+        if ($since !== null && substr((string) $since, 0, 10) > $date) return null;
+        return (int) $en['id'];
+    }
+
+    private function approvedPermissionFor(int $studentId, string $date): ?int
+    {
+        $p = $this->db->prepare("SELECT id FROM student_permissions WHERE student_id = ? AND ? BETWEEN start_date AND end_date AND status = 'approved' LIMIT 1");
+        $p->execute([$studentId, $date]);
+        return ((int) $p->fetchColumn()) ?: null;
+    }
+
     private function validateTeachingAttendanceDate(string $date): ?array
     {
         $parsed = \DateTime::createFromFormat('!Y-m-d', $date);
@@ -440,6 +474,9 @@ class AttendanceManager extends BaseAPI
         }
 
         $schoolToday = (new \DateTime('now', new \DateTimeZone('Africa/Nairobi')))->format('Y-m-d');
+        if ($date > $schoolToday) {
+            return $this->errorResponse('Attendance cannot be marked for a day that has not happened yet.', 422);
+        }
         if (!$this->userCanManageAllAttendance() && $date !== $schoolToday) {
             return $this->errorResponse('Teaching staff may mark attendance for today only.', 422);
         }
@@ -451,40 +488,33 @@ class AttendanceManager extends BaseAPI
     // ========================================================================
 
     /**
-     * GET /api/attendance/today — today's combined student + staff counts.
+     * Today's learners (school days by the AttendanceMetrics rule, class
+     * registers only, each learner once) and staff (each staff member once;
+     * late counts as present), kept apart. The top-level present/absent/total/
+     * percentage stay for older callers and describe learners.
      */
     public function getToday(array $data = [])
     {
         try {
             $today = date('Y-m-d');
-            $stmt = $this->db->prepare(
-                "(SELECT SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
-                         SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent,
-                         COUNT(*) AS total
-                  FROM student_attendance
-                  WHERE date = ?)
-                 UNION ALL
-                 (SELECT SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
-                         SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent,
-                         COUNT(*) AS total
-                  FROM staff_attendance
-                  WHERE date = ?)"
-            );
-            $stmt->execute([$today, $today]);
-
-            $studentRow = $stmt->fetch(PDO::FETCH_ASSOC) ?: ['present' => 0, 'absent' => 0, 'total' => 0];
-            $staffRow = $stmt->fetch(PDO::FETCH_ASSOC) ?: ['present' => 0, 'absent' => 0, 'total' => 0];
-
-            $present = (int) ($studentRow['present'] ?? 0) + (int) ($staffRow['present'] ?? 0);
-            $absent = (int) ($studentRow['absent'] ?? 0) + (int) ($staffRow['absent'] ?? 0);
-            $total = (int) ($studentRow['total'] ?? 0) + (int) ($staffRow['total'] ?? 0);
-            $percentage = $total > 0 ? round(($present / $total) * 100, 2) : 0;
+            $learners = $this->learnerDayFigures("sa.date = ?", [$today]);
+            $st = $this->db->prepare("SELECT COUNT(DISTINCT staff_id) AS total,
+                                             COUNT(DISTINCT CASE WHEN status IN ('present','late') THEN staff_id END) AS attended,
+                                             COUNT(DISTINCT CASE WHEN status = 'late' THEN staff_id END) AS late
+                                        FROM staff_attendance WHERE date = ?");
+            $st->execute([$today]);
+            $staff = $st->fetch(PDO::FETCH_ASSOC) ?: [];
+            $staffTotal = (int) ($staff['total'] ?? 0);
+            $staffAttended = (int) ($staff['attended'] ?? 0);
 
             return $this->successResponse([
-                'present' => $present,
-                'absent' => $absent,
-                'total' => $total,
-                'percentage' => (float) $percentage,
+                'present' => $learners['attended_days'],
+                'absent' => $learners['absent_days'] + $learners['excused_days'],
+                'total' => $learners['total_days'],
+                'percentage' => $learners['attendance_rate'],
+                'students' => $learners,
+                'staff' => ['total' => $staffTotal, 'present' => $staffAttended, 'late' => (int) ($staff['late'] ?? 0),
+                            'absent' => $staffTotal - $staffAttended, 'percentage' => AttendanceMetrics::rate($staffAttended, $staffTotal)],
                 'date' => $today,
                 'timestamp' => date('Y-m-d H:i:s'),
             ], 'Today attendance statistics');
@@ -494,30 +524,19 @@ class AttendanceManager extends BaseAPI
         }
     }
 
-    /**
-     * GET /api/attendance/today-attendance — today's student attendance percentage.
-     */
+    /** Today's learner attendance (each learner once, late counts as present). */
     public function getTodayAttendance(array $data = [])
     {
         try {
             $today = date('Y-m-d');
-            $stmt = $this->db->prepare(
-                "SELECT COUNT(*) AS total_students,
-                        SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present_students
-                 FROM student_attendance
-                 WHERE date = ?"
-            );
-            $stmt->execute([$today]);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            $totalStudents = (int) ($row['total_students'] ?? 0);
-            $presentStudents = (int) ($row['present_students'] ?? 0);
-            $percentage = $totalStudents > 0 ? round(($presentStudents / $totalStudents) * 100, 1) : 0;
-
+            $f = $this->learnerDayFigures("sa.date = ?", [$today]);
             return $this->successResponse([
-                'total_students' => $totalStudents,
-                'present_students' => $presentStudents,
-                'attendance_percentage' => (float) $percentage,
+                'total_students' => $f['total_days'],
+                'present_students' => $f['attended_days'],
+                'late_students' => $f['late_days'],
+                'excused_students' => $f['excused_days'],
+                'absent_students' => $f['absent_days'],
+                'attendance_percentage' => $f['attendance_rate'],
                 'date' => $today,
                 'timestamp' => date('Y-m-d H:i:s'),
             ], 'Student attendance statistics');
@@ -525,6 +544,14 @@ class AttendanceManager extends BaseAPI
             $this->logError($e, 'getTodayAttendance');
             return $this->errorResponse('An internal error occurred.', 500);
         }
+    }
+
+    /** AttendanceMetrics figures over the learner-days matching a raw-row filter. */
+    private function learnerDayFigures(string $where, array $params): array
+    {
+        $stmt = $this->db->prepare("SELECT " . AttendanceMetrics::dayColumns('d') . " FROM " . AttendanceMetrics::studentDays($where) . " d");
+        $stmt->execute($params);
+        return AttendanceMetrics::figures($stmt->fetch(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -540,33 +567,30 @@ class AttendanceManager extends BaseAPI
 
             $termId = $data['termId'] ?? $data['term_id'] ?? $_GET['termId'] ?? $_GET['term_id'] ?? null;
 
-            $sql = "SELECT COUNT(*) AS total_days,
-                           SUM(CASE WHEN sa.status = 'present' THEN 1 ELSE 0 END) AS present_days
-                    FROM student_attendance sa
-                    JOIN student_academic_enrollments en ON en.id = sa.student_academic_enrollment_id
-                    WHERE en.student_id = ? AND en.enrollment_status = 'active'";
+            // Every enrollment the learner has had (past years are 'completed',
+            // so filtering on 'active' made earlier terms show nothing).
+            $where = "sa.student_academic_enrollment_id IN (SELECT id FROM " . ReadReplicaService::qualifiedRef('student_academic_enrollments') . " WHERE student_id = ?)";
             $params = [(int) $studentId];
-
             if ($termId) {
-                $sql .= " AND sa.date BETWEEN (SELECT opening_date FROM academic_year_terms WHERE id = ?)
-                                       AND (SELECT closing_date FROM academic_year_terms WHERE id = ?)";
-                $params[] = (int) $termId;
-                $params[] = (int) $termId;
+                $t = $this->db->prepare('SELECT opening_date, closing_date FROM academic_year_terms WHERE id = ?');
+                $t->execute([(int) $termId]);
+                $term = $t->fetch(PDO::FETCH_ASSOC);
+                if (!$term) {
+                    return $this->errorResponse('Term not found', 404);
+                }
+                $where .= ' AND sa.date BETWEEN ? AND ?';
+                array_push($params, $term['opening_date'], $term['closing_date']);
             }
-
-            $stmt = $this->db->prepare($sql);
-            $stmt->execute($params);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            $total = (int) ($row['total_days'] ?? 0);
-            $present = (int) ($row['present_days'] ?? 0);
-            $percentage = $total > 0 ? round(100 * $present / $total, 2) : 0;
+            $f = $this->learnerDayFigures($where, $params);
 
             return $this->successResponse([
                 'student_id' => (int) $studentId,
-                'total_days' => $total,
-                'present_days' => $present,
-                'percentage' => $percentage,
+                'total_days' => $f['total_days'],
+                'present_days' => $f['attended_days'],
+                'late_days' => $f['late_days'],
+                'excused_days' => $f['excused_days'],
+                'absent_days' => $f['absent_days'],
+                'percentage' => $f['attendance_rate'],
                 'term_id' => $termId,
             ], 'Attendance percentage calculated');
         } catch (Exception $e) {
@@ -760,6 +784,7 @@ class AttendanceManager extends BaseAPI
             $markedBy = $this->currentUserId();
             $created = 0;
             $updated = 0;
+            $skipped = [];
 
             foreach ($attendance as $record) {
                 $status = strtolower(trim((string) ($record['status'] ?? 'not_marked')));
@@ -767,6 +792,7 @@ class AttendanceManager extends BaseAPI
                     return $this->errorResponse('Invalid learner attendance status.', 422);
                 }
             }
+            $this->db->beginTransaction();
 
             foreach ($attendance as $record) {
                 $studentId = $record['student_id'] ?? null;
@@ -782,19 +808,15 @@ class AttendanceManager extends BaseAPI
                 $notes = trim((string) ($record['note'] ?? $record['notes'] ?? ''));
                 $notes = $notes === '' ? null : substr($notes, 0, 1000);
 
-                $enrollStmt = $this->db->prepare(
-                    "SELECT en.id FROM " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " en
-                     JOIN " . ReadReplicaService::qualifiedRef("students") . " s ON s.id=en.student_id
-                     LEFT JOIN " . ReadReplicaService::qualifiedRef("admission_applications") . " aa ON aa.id=s.application_id
-                     WHERE en.student_id = ? AND en.academic_year_class_stream_id = ? AND en.enrollment_status = 'active'
-                       AND COALESCE(CASE WHEN s.entry_source = 'admission' THEN aa.enrolled_at END, CASE WHEN s.entry_source IS NULL OR s.entry_source <> 'admission' THEN en.enrolled_on END) <= ?
-                     LIMIT 1"
-                );
-                $enrollStmt->execute([(int) $studentId, (int) $streamId, $date]);
-                $enrollmentId = $enrollStmt->fetchColumn();
+                $enrollmentId = $this->enrollmentFor((int) $studentId, (int) $streamId, (string) $date);
                 if (!$enrollmentId) {
+                    $skipped[] = (int) $studentId;
                     continue;
                 }
+                // An approved permission makes an absence excused; a learner
+                // marked present again loses any old absence reason.
+                $permissionId = $status === 'absent' ? $this->approvedPermissionFor((int) $studentId, (string) $date) : null;
+                $absenceReason = $status === 'absent' ? ($permissionId ? 'permission' : 'unexcused') : null;
 
                 $existStmt = $this->db->prepare(
                     "SELECT id FROM student_attendance
@@ -805,24 +827,33 @@ class AttendanceManager extends BaseAPI
                 $existing = $existStmt->fetchColumn();
 
                 if ($existing) {
-                    $upd = $this->db->prepare("UPDATE student_attendance SET status = ?, notes = ?, marked_by = ? WHERE id = ?");
-                    $upd->execute([$status, $notes, $markedBy, (int) $existing]);
+                    $upd = $this->db->prepare("UPDATE student_attendance SET status = ?, absence_reason = ?, permission_id = ?, notes = ?, marked_by = ? WHERE id = ?");
+                    $upd->execute([$status, $absenceReason, $permissionId, $notes, $markedBy, (int) $existing]);
                     $updated++;
                 } else {
                     $ins = $this->db->prepare(
                         "INSERT INTO student_attendance
-                         (student_academic_enrollment_id, date, status, session_id, register_type, notes, marked_by, created_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, NOW())"
+                         (student_academic_enrollment_id, date, status, absence_reason, permission_id, session_id, register_type, notes, marked_by, created_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
                     );
-                    $ins->execute([(int) $enrollmentId, $date, $status, $sessionId ? (int) $sessionId : null, $registerType, $notes, $markedBy]);
+                    $ins->execute([(int) $enrollmentId, $date, $status, $absenceReason, $permissionId, $sessionId ? (int) $sessionId : null, $registerType, $notes, $markedBy]);
                     $created++;
                 }
+            }
+            $this->db->commit();
+            // Update the register at once so it does not read 'overdue' until
+            // the next background run.
+            if ($sessionId) {
+                try { (new \App\API\Services\AttendanceRegisterService($this->db))->reconcileForMarking((int) $streamId, (int) $sessionId, (string) $date); }
+                catch (\Throwable $e) { $this->logError($e, 'postMarkBulk register refresh'); }
             }
 
             return $this->successResponse([
                 'created' => $created,
                 'updated' => $updated,
                 'total' => $created + $updated,
+                // Learners not enrolled in this class on that date are not saved; say so.
+                'skipped_student_ids' => $skipped,
                 'date' => $date,
                 'stream_id' => (int) $streamId,
                 'term_id' => $termId,
@@ -830,6 +861,7 @@ class AttendanceManager extends BaseAPI
                 'register_type' => $registerType,
             ], 'Attendance marked successfully');
         } catch (Exception $e) {
+            if ($this->db->inTransaction()) $this->db->rollBack();
             $this->logError($e, 'postMarkBulk');
             return $this->errorResponse('An internal error occurred.', 500);
         }
@@ -1182,16 +1214,7 @@ class AttendanceManager extends BaseAPI
                     }
                 }
 
-                $enrollStmt = $this->db->prepare(
-                    "SELECT en.id FROM " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " en
-                     JOIN " . ReadReplicaService::qualifiedRef("students") . " s ON s.id=en.student_id
-                     LEFT JOIN " . ReadReplicaService::qualifiedRef("admission_applications") . " aa ON aa.id=s.application_id
-                     WHERE en.student_id = ? AND en.academic_year_class_stream_id = ? AND en.enrollment_status = 'active'
-                       AND COALESCE(CASE WHEN s.entry_source = 'admission' THEN aa.enrolled_at END, CASE WHEN s.entry_source IS NULL OR s.entry_source <> 'admission' THEN en.enrolled_on END) <= ?
-                     LIMIT 1"
-                );
-                $enrollStmt->execute([(int) $studentId, (int) $streamId, $date]);
-                $enrollmentId = $enrollStmt->fetchColumn();
+                $enrollmentId = $streamId ? $this->enrollmentFor((int) $studentId, (int) $streamId, (string) $date) : null;
                 if (!$enrollmentId) {
                     continue;
                 }
@@ -1207,20 +1230,21 @@ class AttendanceManager extends BaseAPI
                 if ($existing) {
                     $upd = $this->db->prepare(
                         "UPDATE student_attendance
-                         SET status = ?, absence_reason = ?, permission_id = ?, notes = ?, check_in_time = CURTIME()
+                         SET status = ?, absence_reason = ?, permission_id = ?, notes = ?,
+                             check_in_time = IF(? = CURDATE(), CURTIME(), check_in_time)
                          WHERE id = ?"
                     );
-                    $upd->execute([$status, $absenceReason, $permissionId, $notes, (int) $existing]);
+                    $upd->execute([$status, $absenceReason, $permissionId, $notes, $date, (int) $existing]);
                     $updated++;
                 } else {
                     $ins = $this->db->prepare(
                         "INSERT INTO student_attendance
                          (student_academic_enrollment_id, date, status, session_id, register_type, check_in_time,
                           absence_reason, permission_id, notes, marked_by, created_at)
-                         VALUES (?, ?, ?, ?, ?, CURTIME(), ?, ?, ?, ?, NOW())"
+                         VALUES (?, ?, ?, ?, ?, IF(? = CURDATE(), CURTIME(), NULL), ?, ?, ?, ?, NOW())"
                     );
                     $ins->execute([
-                        (int) $enrollmentId, $date, $status, (int) $sessionId, $registerType,
+                        (int) $enrollmentId, $date, $status, (int) $sessionId, $registerType, $date,
                         $absenceReason, $permissionId, $notes, $markedBy,
                     ]);
                     $created++;
@@ -1311,7 +1335,7 @@ class AttendanceManager extends BaseAPI
                         GROUP_CONCAT(DISTINCT CASE WHEN absence_reason = 'permission' THEN date END) AS permission_dates,
                         MAX(CASE WHEN status = 'absent' OR absence_reason = 'permission' THEN date END) AS last_absent_date
                     FROM " . \App\API\Services\ReadReplicaService::qualifiedRef('student_attendance_summary') . " en
-                    WHERE date BETWEEN ? AND ?";
+                    WHERE date BETWEEN ? AND ? AND COALESCE(session_type, 'academic') NOT IN ('boarding', 'activity')";
             $params = [$dateFrom, $dateTo];
 
             $sql .= $streamScope['sql'];
@@ -1340,15 +1364,15 @@ class AttendanceManager extends BaseAPI
                     }
                 }
                 foreach ($unmarkedDates as $unmarkedDate => $_) $dates[$unmarkedDate] = 'unmarked';
-                $unmarkedDays = count($unmarkedDates);
-                $row['unmarked'] = $unmarkedDays;
-                $row['total_days'] = count($dates);
+                $row['unmarked'] = count($unmarkedDates);
                 foreach (['present', 'absent', 'late', 'permission'] as $state) {
                     $row[$state] = count(array_filter($dates, static fn(string $dayState): bool => $dayState === $state));
                 }
-                $row['attendance_percentage'] = $row['total_days'] > 0
-                    ? round(($row['present'] / $row['total_days']) * 100, 1)
-                    : 0;
+                // Marked school days only: a register the teacher never marked
+                // is shown as unmarked, never held against the learner.
+                $row['total_days'] = $row['present'] + $row['late'] + $row['absent'] + $row['permission'];
+                $row['attendance_percentage'] = AttendanceMetrics::rate($row['present'] + $row['late'], $row['total_days']);
+                $row['day_states'] = $dates;
                 return $row;
             }, $stmt->fetchAll(PDO::FETCH_ASSOC));
             $studentsById = [];
@@ -1357,7 +1381,7 @@ class AttendanceManager extends BaseAPI
                 if (isset($studentsById[$studentId])) continue;
                 $meta = $unmarked['meta'];
                 $studentsById[$studentId] = array_merge($meta, [
-                    'student_type_code' => '', 'total_days' => count($unmarked['dates']),
+                    'student_type_code' => '', 'total_days' => 0, 'day_states' => array_fill_keys(array_keys($unmarked['dates']), 'unmarked'),
                     'present' => 0, 'absent' => 0, 'late' => 0, 'permission' => 0,
                     'unmarked' => count($unmarked['dates']), 'attendance_percentage' => 0,
                     'last_absent_date' => null,
@@ -1381,7 +1405,7 @@ class AttendanceManager extends BaseAPI
                     ];
                 }
                 $byClass[$className]['total_enrolled']++;
-                $byClass[$className]['present'] += (int) ($student['present'] ?? 0);
+                $byClass[$className]['present'] += (int) ($student['present'] ?? 0) + (int) ($student['late'] ?? 0);
                 $byClass[$className]['total_days'] += (int) ($student['total_days'] ?? 0);
                 $byClass[$className]['present_today'] += (int) ($student['present'] ?? 0) > 0 ? 1 : 0;
                 $byClass[$className]['absent_today'] += (int) ($student['absent'] ?? 0) > 0 ? 1 : 0;
@@ -1394,42 +1418,23 @@ class AttendanceManager extends BaseAPI
                 return $row;
             }, $byClass));
 
-            $trendSql = "SELECT
-                            date,
-                            SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present,
-                            SUM(CASE WHEN status = 'absent' AND COALESCE(absence_reason, 'unexcused') <> 'permission' THEN 1 ELSE 0 END) AS absent,
-                            SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) AS late,
-                            SUM(CASE WHEN absence_reason = 'permission' THEN 1 ELSE 0 END) AS permission,
-                            COUNT(*) AS total
-                         FROM " . \App\API\Services\ReadReplicaService::qualifiedRef('student_attendance_summary') . "
-                         WHERE date BETWEEN ? AND ?";
-            $trendParams = [$dateFrom, $dateTo];
-
-            $trendSql .= $streamScope['sql'];
-            $trendParams = array_merge($trendParams, $streamScope['params']);
-
-            if ($sessionId) {
-                // The aggregate view already carries session_name. Keep the
-                // trend filter on that same source; the former subquery
-                // referenced an undefined sa2 alias and could not execute.
-                $trendSql .= ' AND session_name = (SELECT name FROM attendance_sessions WHERE id = ?)';
-                $trendParams[] = (int) $sessionId;
+            // Day by day, from the same per-learner day states as the table
+            // above (each learner once a day), so the two always agree.
+            $byDate = [];
+            foreach ($students as $student) {
+                foreach (($student['day_states'] ?? []) as $day => $state) {
+                    $byDate[$day] ??= ['date' => $day, 'present' => 0, 'absent' => 0, 'late' => 0, 'permission' => 0, 'unmarked' => 0, 'total' => 0];
+                    $byDate[$day][$state] = ($byDate[$day][$state] ?? 0) + 1;
+                    if ($state !== 'unmarked') $byDate[$day]['total']++;
+                }
             }
-
-            $trendSql .= " GROUP BY date ORDER BY date ASC";
-            $trendStmt = $this->db->prepare($trendSql);
-            $trendStmt->execute($trendParams);
-
+            ksort($byDate);
             $trend = array_map(static function (array $row): array {
-                return [
-                    'date' => $row['date'],
-                    'present' => (int) ($row['present'] ?? 0),
-                    'absent' => (int) ($row['absent'] ?? 0),
-                    'late' => (int) ($row['late'] ?? 0),
-                    'permission' => (int) ($row['permission'] ?? 0),
-                    'total' => (int) ($row['total'] ?? 0),
-                ];
-            }, $trendStmt->fetchAll(PDO::FETCH_ASSOC));
+                $row['attendance_rate'] = AttendanceMetrics::rate($row['present'] + $row['late'], $row['total']);
+                return $row;
+            }, array_values($byDate));
+            foreach ($students as &$student) unset($student['day_states']);
+            unset($student);
 
             $lowAttendance = array_values(array_map(static function (array $student): array {
                 return [

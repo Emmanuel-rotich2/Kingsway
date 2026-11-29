@@ -18,6 +18,15 @@ require __DIR__ . '/_head.php';
       </div>
     </div>
   </div>
+  <section class="pp-card mb-4" id="ppMinistry" aria-label="From the chaplain" hidden>
+    <div class="pp-card-body">
+      <div class="row g-4">
+        <div class="col-lg-7" id="ppVerse"></div>
+        <div class="col-lg-5" id="ppPrayer"></div>
+      </div>
+      <div class="small text-muted mt-3" id="ppThemes"></div>
+    </div>
+  </section>
   <div class="row g-3 mb-4" id="ppKpis"></div>
   <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
     <div>

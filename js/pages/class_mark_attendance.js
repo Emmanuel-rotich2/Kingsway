@@ -117,12 +117,25 @@ const ClassMarkAttendanceController = {
     const pending = rows.length - attendance.length;
     if (!stream_id || !session_id || !rows.length) return this.message('Select an applicable attendance session before saving.', 'warning');
     if (!attendance.length) return this.message('No learner has been marked. Every learner remains Not marked.', 'warning');
-    try { await window.API.apiCall('/attendance/mark-bulk', 'POST', { stream_id, date, session_id, register_type: 'class', attendance }); window.RealtimePresence?.end(`attendance_register:${stream_id}:${session_id}:${date}`); await this.loadStudents(); this.message(`Attendance saved for ${attendance.length} learner${attendance.length === 1 ? '' : 's'}. ${pending ? `${pending} remain Not marked.` : 'The register is complete.'}`, pending ? 'warning' : 'success'); } catch (e) { this.message(e.message || 'Attendance could not be saved.', 'danger'); }
+    try {
+      const res = await window.API.apiCall('/attendance/mark-bulk', 'POST', { stream_id, date, session_id, register_type: 'class', attendance });
+      const out = res?.data ?? res ?? {};
+      const skipped = Array.isArray(out.skipped_student_ids) ? out.skipped_student_ids.length : 0;
+      const saved = Number(out.total ?? attendance.length) || 0;
+      window.RealtimePresence?.end(`attendance_register:${stream_id}:${session_id}:${date}`);
+      await this.loadStudents();
+      // Learners not enrolled in this class on that date are not saved: say so instead of claiming success.
+      const parts = [`Attendance saved for ${saved} learner${saved === 1 ? '' : 's'}.`];
+      if (skipped) parts.push(`${skipped} learner${skipped === 1 ? ' was' : 's were'} not saved because ${skipped === 1 ? 'they are' : 'they are'} not enrolled in this class on that date.`);
+      parts.push(pending ? `${pending} remain Not marked.` : (skipped ? '' : 'The register is complete.'));
+      this.message(parts.filter(Boolean).join(' '), pending || skipped ? 'warning' : 'success');
+    } catch (e) { this.message(e.message || 'Attendance could not be saved.', 'danger'); }
   },
   localDate() { const now = new Date(); const offset = now.getTimezoneOffset() * 60000; return new Date(now.getTime() - offset).toISOString().slice(0, 10); },
   message(text, type) { const el = document.getElementById('classAttendanceMessage'); el.textContent = text; el.className = `alert alert-${type}`; },
   esc(value) { const d = document.createElement('div'); d.textContent = value == null ? '' : String(value); return d.innerHTML; }
 };
-document.addEventListener('DOMContentLoaded', () => ClassMarkAttendanceController.init());
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => ClassMarkAttendanceController.init());
+else ClassMarkAttendanceController.init();
 
 window.ClassMarkAttendanceController = ClassMarkAttendanceController;
