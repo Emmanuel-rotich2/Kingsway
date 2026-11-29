@@ -156,7 +156,7 @@
       var token = this.getToken();
       var expires = sessionStorage.getItem(EXPIRES_KEY);
       if (token && expires && new Date(expires) > new Date()) {
-        return true;
+        return await this.ensureSignedInAs();
       }
       if (token && expires) {
         this.clearAuth();
@@ -166,6 +166,77 @@
       if (original) login += '?next=' + encodeURIComponent('/' + original);
       window.location.replace(login);
       return false;
+    },
+
+    /* ── Household sign-in: "Who is signing in?" ─────────────────────
+     * Asked once per sign-in, only when the phone used is shared by more
+     * than one parent of the family (the server decides). Until a name is
+     * chosen nothing can be changed; everything done afterwards is recorded
+     * under that parent. */
+    ensureSignedInAs: async function () {
+      var self = this;
+      var who;
+      try {
+        var resp = await this.apiFetch('/who-am-i', 'GET');
+        who = resp && resp.data !== undefined ? resp.data : resp;
+      } catch (e) {
+        return true; // never lock a family out over this check
+      }
+      if (!who || !who.needs_choice) {
+        if (who && who.chosen_name) this.setParentName(String(who.chosen_name).split(' ')[0]);
+        return true;
+      }
+      return new Promise(function () {
+        self.showWhoIsSigningIn(who);
+      });
+    },
+
+    showWhoIsSigningIn: function (who) {
+      var self = this;
+      var esc = this.esc;
+      var old = document.getElementById('ppWhoModal');
+      if (old) old.remove();
+      var buttons = (who.parents || []).map(function (p) {
+        return '<button type="button" class="list-group-item list-group-item-action d-flex align-items-center gap-3 py-3" data-parent-id="' +
+          Number(p.parent_id) + '">' +
+          '<i class="bi bi-person-circle fs-3 text-primary" aria-hidden="true"></i>' +
+          '<span class="text-start"><span class="d-block fw-semibold">' + esc(p.name) + '</span>' +
+          (p.phones && p.phones.length ? '<small class="text-muted">' + esc(p.phones.join(', ')) + '</small>' : '') +
+          '</span></button>';
+      }).join('');
+      var html =
+        '<div class="modal fade" id="ppWhoModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false" aria-labelledby="ppWhoTitle" aria-modal="true" role="dialog">' +
+        '<div class="modal-dialog modal-dialog-centered"><div class="modal-content">' +
+        '<div class="modal-header"><h2 class="modal-title h5" id="ppWhoTitle">Who is signing in?</h2></div>' +
+        '<div class="modal-body">' +
+        '<p class="mb-3">' + esc(who.household_name || 'Your family') + ' shares the number ' +
+        esc(who.signed_in_with || '') + '. Choose your name so the school knows who is using the portal.</p>' +
+        '<div class="list-group" id="ppWhoList">' + buttons + '</div>' +
+        '<div class="alert alert-danger mt-3 d-none" id="ppWhoError" role="alert"></div>' +
+        '</div>' +
+        '<div class="modal-footer"><button type="button" class="btn btn-link text-muted" id="ppWhoLogout">Not you? Sign out</button></div>' +
+        '</div></div></div>';
+      document.body.insertAdjacentHTML('beforeend', html);
+      var el = document.getElementById('ppWhoModal');
+      var modal = window.bootstrap && window.bootstrap.Modal ? new window.bootstrap.Modal(el) : null;
+      if (modal) modal.show(); else { el.classList.add('show'); el.style.display = 'block'; }
+
+      el.querySelectorAll('[data-parent-id]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var err = document.getElementById('ppWhoError');
+          err.classList.add('d-none');
+          el.querySelectorAll('[data-parent-id]').forEach(function (b) { b.disabled = true; });
+          try {
+            await self.apiFetch('/sign-in-as', 'POST', { parent_id: Number(btn.getAttribute('data-parent-id')) });
+            window.location.reload();
+          } catch (e) {
+            err.textContent = (e && e.message) || 'That did not work. Try again.';
+            err.classList.remove('d-none');
+            el.querySelectorAll('[data-parent-id]').forEach(function (b) { b.disabled = false; });
+          }
+        });
+      });
+      document.getElementById('ppWhoLogout').addEventListener('click', function () { self.logout(); });
     },
 
     async loadDashboard() {

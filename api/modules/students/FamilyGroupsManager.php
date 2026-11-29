@@ -529,6 +529,9 @@ class FamilyGroupsManager
 
             $this->pdo->commit();
 
+            // A changed phone can put the parent in a household (one family).
+            (new \App\API\Services\HouseholdService($this->pdo))->afterPhoneChanged($parentId);
+
             return [
                 'success' => true,
                 'message' => 'Parent updated successfully'
@@ -578,6 +581,9 @@ class FamilyGroupsManager
             $stmt->bindValue(':is_emergency_contact2', $linkData['is_emergency_contact'] ?? 0, PDO::PARAM_INT);
             $stmt->execute();
 
+            // One household, one family (shared phone or shared learner).
+            (new \App\API\Services\HouseholdService($this->pdo))->afterLinkCreated($parentId, $studentId);
+
             return [
                 'success' => true,
                 'message' => 'Parent linked to student successfully'
@@ -610,6 +616,8 @@ class FamilyGroupsManager
             $stmt->execute();
 
             if ($stmt->rowCount() > 0) {
+                // The learner leaves that parent's household (all its parents).
+                (new \App\API\Services\HouseholdService($this->pdo))->afterLinkRemoved($parentId, $studentId);
                 return [
                     'success' => true,
                     'message' => 'Parent unlinked from student successfully'

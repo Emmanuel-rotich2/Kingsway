@@ -1233,6 +1233,11 @@ class DataImporter
              ON DUPLICATE KEY UPDATE relationship=VALUES(relationship), is_primary_contact=VALUES(is_primary_contact)'
         );
         $stmt->execute([':sid' => $studentId, ':pid' => $parentId, ':rel' => $rel, ':ip' => $primary, ':ie' => $primary]);
+
+        // One household, one family (shared phone or shared learner).
+        if ($this->db instanceof \PDO) {
+            (new \App\API\Services\HouseholdService($this->db))->afterLinkCreated($parentId, (int) $studentId);
+        }
     }
 
     /** Grade a percentage on the school's CBC scale (shared grader). */

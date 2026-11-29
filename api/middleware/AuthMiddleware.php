@@ -414,6 +414,39 @@ class AuthMiddleware
             $_SERVER['auth_user'] = $authUser;
             $_SERVER['auth_session_id'] = (int) $session['id'];
 
+            // Household sign-in: the parent who said "this is me" after
+            // signing in acts for this session (messages, tickets, payments
+            // are recorded under them). Only a parent of the same household
+            // is ever accepted; otherwise the account holder acts.
+            if (!empty($authUser['parent_id'])) {
+                try {
+                    $acting = (new \App\API\Services\HouseholdService(
+                        \App\Database\Database::getInstance()->getConnection()
+                    ))->actingParentFor((int) $session['id'], (int) $userId, (int) $authUser['parent_id']);
+                    $_SERVER['auth_user']['token_parent_id'] = (int) $authUser['parent_id'];
+                    $_SERVER['auth_user']['parent_id'] = $acting['parent_id'];
+                    $_SERVER['auth_user']['household_id'] = $acting['household_id'];
+                    $_SERVER['auth_user']['needs_sign_in_choice'] = $acting['needs_choice'];
+                } catch (\Throwable $error) {
+                    // households not installed: the account holder acts
+                    $acting = ['needs_choice' => false];
+                }
+                // Nothing is changed in a household's name until someone has
+                // said who they are; reading is allowed.
+                $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+                if (!empty($acting['needs_choice']) && !in_array($method, ['GET', 'HEAD', 'OPTIONS'], true)) {
+                    $p = self::normalizeApiPath(strtolower((string) parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH)));
+                    $allowed = ['parent-portal/sign-in-as', 'parent-portal/logout', 'auth/logout', 'auth/refresh', 'auth/refresh-token', 'auth/refresh-session', 'system/client-log'];
+                    $ok = false;
+                    foreach ($allowed as $a) {
+                        if (str_ends_with(rtrim($p, '/'), $a)) { $ok = true; break; }
+                    }
+                    if (!$ok) {
+                        self::deny(409, 'Choose who is signing in first.');
+                    }
+                }
+            }
+
             // A normal, post-OTP session is still restricted until the staff
             // member has completed personal details and the school-owned
             // employment assignment. Client-side redirects alone are not an

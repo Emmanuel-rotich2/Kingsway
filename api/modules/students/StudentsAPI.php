@@ -1078,6 +1078,10 @@ class StudentsAPI extends BaseAPI
             ");
             $stmt->execute([$studentId, $parentId]);
         }
+
+        // One household, one family: the parent's household sees this child,
+        // and this parent sees the household's other children.
+        (new \App\API\Services\HouseholdService($this->db))->afterLinkCreated((int) $parentId, (int) $studentId);
     }
 
     private function getStudentOverviewRecord($id)
@@ -2531,6 +2535,10 @@ private function getCurrentStudentTransport(int $studentId): array
             $parentData['occupation'] ?? null,
             $parentData['address'] ?? null
         ]);
+        // Read the parent id now: the contact-point insert below moves
+        // lastInsertId() to the contact point, and returning that linked
+        // learners to whichever parent had that id (import of 2026-10-01).
+        $parentId = (int) $this->db->lastInsertId();
 
         // Store the secondary phone as a contact point so swapped
         // primary/secondary pairs in the migration sheet both resolve on the
@@ -2543,7 +2551,7 @@ private function getCurrentStudentTransport(int $studentId): array
             ")->execute([$personId, $secondaryPhone]);
         }
 
-        return (int) $this->db->lastInsertId();
+        return $parentId;
     }
 
     /**
@@ -2559,7 +2567,6 @@ private function getCurrentStudentTransport(int $studentId): array
             'gender' => 'gender',
             'date_of_birth' => 'dob',
             'phone_1' => 'phone',
-            'phone_2' => 'phone',
             'email' => 'email',
         ];
 
@@ -2568,7 +2575,9 @@ private function getCurrentStudentTransport(int $studentId): array
         foreach ($personFieldMap as $inputKey => $column) {
             if (!empty($parentData[$inputKey])) {
                 $personSets[] = "{$column} = ?";
-                $personParams[] = $parentData[$inputKey];
+                $personParams[] = $inputKey === 'phone_1'
+                    ? (PhoneNumberNormalizer::normalize($parentData[$inputKey]) ?? $parentData[$inputKey])
+                    : $parentData[$inputKey];
             }
         }
 
@@ -2606,6 +2615,19 @@ private function getCurrentStudentTransport(int $studentId): array
         $parentPersonStmt = $this->db->prepare('SELECT person_id FROM parents WHERE id = ? LIMIT 1');
         $parentPersonStmt->execute([$parentId]);
         $personId = (int) $parentPersonStmt->fetchColumn();
+        // The secondary phone is a contact point; it used to overwrite the
+        // primary phone on persons.phone.
+        $secondaryPhone = PhoneNumberNormalizer::normalize($parentData['phone_2'] ?? '');
+        if ($personId > 0 && $secondaryPhone !== null) {
+            $this->db->prepare("
+                INSERT INTO person_contact_points (person_id, channel, purpose, contact_value, is_primary)
+                VALUES (?, 'phone', 'communication', ?, 0)
+                ON DUPLICATE KEY UPDATE contact_value = VALUES(contact_value)
+            ")->execute([$personId, $secondaryPhone]);
+        }
+        if (!empty($parentData['phone_1']) || !empty($parentData['phone_2'])) {
+            (new \App\API\Services\HouseholdService($this->db))->afterPhoneChanged($parentId);
+        }
         if ($personId > 0) {
             $parentUser = $this->db->prepare('SELECT id FROM users WHERE person_id=? LIMIT 1');
             $parentUser->execute([$personId]);
@@ -6084,6 +6106,11 @@ private function getCurrentStudentTransport(int $studentId): array
                 $stmt->execute($parentParams);
             }
 
+            // A new phone can put the parent in a household (one family).
+            if (isset($data['phone']) || isset($data['phone_1'])) {
+                (new \App\API\Services\HouseholdService($this->db))->afterPhoneChanged((int) $id);
+            }
+
             return $this->response([
                 'status' => 'success',
                 'message' => 'Parent information updated successfully'
@@ -6108,6 +6135,9 @@ private function getCurrentStudentTransport(int $studentId): array
 
             $stmt = $this->db->prepare("DELETE FROM student_parents WHERE student_id = ? AND parent_id = ?");
             $stmt->execute([$data['student_id'], $data['parent_id']]);
+            // The learner leaves that parent's household, so the household
+            // link does not come back on the next change.
+            (new \App\API\Services\HouseholdService($this->db))->afterLinkRemoved((int) $data['parent_id'], (int) $data['student_id']);
 
             return $this->response([
                 'status' => 'success',
@@ -7345,7 +7375,11 @@ private function getCurrentStudentTransport(int $studentId): array
             $preCurrentPaid = round($preCurrentPaid - $credit, 2);
         }
 
-        $currentContextPaid = $currentTermPaid;
+        // What the year's payment left over after the earlier terms belongs to
+        // the current term too. It used to be dropped: a learner whose
+        // "paid this year" covered Term 3 but whose "paid this term" was 0
+        // kept Term 3 unpaid (import of 2026-10-01: 1055, 1568, 1569, 1570).
+        $currentContextPaid = round($currentTermPaid + $preCurrentPaid, 2);
         foreach ($obligations as $index => $obligation) {
             if ((int) $obligation['academic_year_term_id'] > $currentTermId) continue;
             $netDue = max(0, (float) $obligation['amount_due']
@@ -7523,7 +7557,10 @@ private function getCurrentStudentTransport(int $studentId): array
         }
 
         if (!$parentId && $email !== '') {
-            $stmt = $this->db->prepare("SELECT id FROM parents WHERE id = ? LIMIT 1");
+            $stmt = $this->db->prepare("
+                SELECT p.id FROM parents p JOIN persons pp ON pp.id = p.person_id
+                WHERE LOWER(pp.email) = LOWER(?) LIMIT 1
+            ");
             $stmt->execute([$email]);
             $parentId = (int) ($stmt->fetchColumn() ?: 0);
         }
