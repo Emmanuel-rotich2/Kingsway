@@ -20,7 +20,7 @@
                     <h4 class="care-title mb-1"><i class="bi bi-heart me-2"></i>Counseling Records</h4>
                     <p class="text-muted mb-0">Confidential student counseling and support records</p><p class="care-seal" role="note"><i class="bi bi-lock" aria-hidden="true"></i>Confidential pastoral record. Share only with staff who need it to help the learner.</p>
                 </div>
-                <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#newSessionModal">
+                <button class="btn btn-primary" type="button" id="newSessionBtn">
                     <i class="bi bi-plus-lg me-1"></i> New Session
                 </button>
             </div>
@@ -112,4 +112,27 @@
 </div>
 
 <?php asset_script($appBase, 'js/pages/counseling_records.js'); ?>
+
+<!-- Record a counselling session (the button above opened a modal that was missing). -->
+<div class="modal fade" id="newSessionModal" tabindex="-1" aria-labelledby="newSessionTitle" aria-hidden="true">
+  <div class="modal-dialog modal-lg"><form class="modal-content" id="newSessionForm" novalidate>
+    <div class="modal-header"><h2 class="modal-title h5" id="newSessionTitle">Record a counselling session</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button></div>
+    <div class="modal-body">
+      <div class="row g-2">
+        <div class="col-md-4"><label class="form-label small" for="nsWho">Counselling</label>
+          <select class="form-select" id="nsWho"><option value="student">A learner</option><option value="staff">A staff member</option></select></div>
+        <div class="col-md-8"><label class="form-label small" for="nsPerson">Name or admission number</label>
+          <input class="form-control" id="nsPerson" list="nsPeople" autocomplete="off" required placeholder="Start typing to find them"><datalist id="nsPeople"></datalist></div>
+        <div class="col-md-6"><label class="form-label small" for="nsDate">When</label><input class="form-control" type="datetime-local" id="nsDate" required></div>
+        <div class="col-md-6"><label class="form-label small" for="nsType">Kind of session</label>
+          <select class="form-select" id="nsType"><option value="individual">One to one</option><option value="group">Group</option><option value="family">With family</option><option value="crisis">Crisis support</option><option value="follow_up">Follow-up</option></select></div>
+        <div class="col-12"><label class="form-label small" for="nsSummary">What was discussed</label><textarea class="form-control" id="nsSummary" rows="3" required maxlength="5000"></textarea></div>
+        <div class="col-12"><label class="form-label small" for="nsPlan">Agreed next steps</label><textarea class="form-control" id="nsPlan" rows="2" maxlength="3000"></textarea></div>
+        <div class="col-md-6"><label class="form-label small" for="nsFollow">Follow up on</label><input class="form-control" type="date" id="nsFollow"></div>
+        <div class="col-12"><label class="form-label small" for="nsPrivate">Private notes (counsellor only)</label><textarea class="form-control" id="nsPrivate" rows="2" maxlength="5000"></textarea></div>
+      </div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button><button type="submit" class="btn btn-primary">Save session</button></div>
+  </form></div>
+</div>
 <?php asset_script($appBase, 'js/components/care_ui.js'); ?>

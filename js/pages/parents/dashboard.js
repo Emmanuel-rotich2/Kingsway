@@ -60,6 +60,31 @@
     }).join('');
   }
 
+  // From the chaplain: today's verse and prayer and the current themes.
+  async function renderMinistry() {
+    var box = document.getElementById('ppMinistry');
+    if (!box || !window.API || !window.API.apiCall) return;
+    try {
+      var r = await window.API.apiCall('/ministry/today', 'GET', null, {}, { checkPermission: false, noRedirect: true });
+      var t = r && r.data !== undefined ? r.data : r;
+      if (!t || (!t.verse && !t.prayer && !t.theme_term && !t.theme_year)) return;
+      var v = t.verse, p = t.prayer;
+      document.getElementById('ppVerse').innerHTML = v
+        ? '<div class="small text-muted mb-1"><i class="bi bi-book me-1"></i>' + (v.is_today ? 'Verse of the day' : 'Latest verse') + '</div>'
+          + '<blockquote class="mb-1" style="font-family:Georgia,serif;font-size:1.15rem;line-height:1.5">' + P.esc(v.body) + '</blockquote>'
+          + '<div class="fw-semibold text-success">' + P.esc(v.scripture_ref || '') + (v.bible_version ? ' (' + P.esc(v.bible_version) + ')' : '') + '</div>'
+        : '';
+      document.getElementById('ppPrayer').innerHTML = p
+        ? '<div class="small text-muted mb-1"><i class="bi bi-heart me-1"></i>' + (p.is_today ? 'Prayer of the day' : 'Latest prayer') + '</div><p class="mb-0" style="font-family:Georgia,serif">' + P.esc(p.body) + '</p>'
+        : '';
+      var themes = [];
+      if (t.theme_year) themes.push('Theme of the year: <strong>' + P.esc(t.theme_year.title || t.theme_year.body) + '</strong>');
+      if (t.theme_term) themes.push('Theme of the term: <strong>' + P.esc(t.theme_term.title || t.theme_term.body) + '</strong>');
+      document.getElementById('ppThemes').innerHTML = themes.join('<br>');
+      box.hidden = false;
+    } catch (_) { /* optional section */ }
+  }
+
   async function init() {
     if (!(await P.ensureAuth())) return;
     var d = await P.loadDashboard();
@@ -71,6 +96,7 @@
       applications = data && data.applications ? data.applications : [];
     } catch (_) { /* dashboard remains usable */ }
     renderKpis(children, applications);
+    renderMinistry();
     renderChildrenCards(children, applications);
     P.storeGuardian(d.parent || {});
     var heading = document.getElementById('ppChildrenHeading');

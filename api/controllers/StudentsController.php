@@ -2457,6 +2457,17 @@ class StudentsController extends BaseController
     /**
      * GET /api/students/discipline-get
      */
+    /** Discipline cases: the Deputy Head (Discipline) manages; Director, School Administrator and Headteacher read. */
+    private function disciplineGuard(bool $manage): ?array
+    {
+        $roles = (array) $this->getUserRoleIds();
+        $ok = $manage ? \App\API\Services\DisciplineReportService::canManage($roles) : \App\API\Services\DisciplineReportService::canRead($roles);
+        if ($ok) return null;
+        return $this->forbidden($manage
+            ? 'Only the Deputy Head (Discipline) can change discipline cases. The Director, School Administrator and Headteacher can read them.'
+            : 'Discipline cases are for the Deputy Head (Discipline), the Headteacher, the School Administrator and the Director. Use Report Indiscipline to report a case.');
+    }
+
     public function getDisciplineGet($id = null, $data = [], $segments = [])
     {
         if ($auth = $this->authorizeStudents(self::STUDENT_DISCIPLINE_PERMS, 'Insufficient permission to view discipline records')) {
@@ -2469,6 +2480,7 @@ class StudentsController extends BaseController
             return $this->handleResponse($this->api->getDisciplineRecordsInfo($studentId));
         }
 
+        if ($g = $this->disciplineGuard(false)) return $g;
         return $this->handleResponse($this->api->listDisciplineCases($data));
     }
 
@@ -2497,6 +2509,7 @@ class StudentsController extends BaseController
      */
     public function putDisciplineUpdate($id = null, $data = [], $segments = [])
     {
+        if ($g = $this->disciplineGuard(true)) return $g;
         if ($auth = $this->authorizeStudents(
             ['students_discipline_edit', 'students_discipline_approve'],
             'Insufficient permission to update discipline cases'
@@ -2517,6 +2530,7 @@ class StudentsController extends BaseController
      */
     public function postDisciplineResolve($id = null, $data = [], $segments = [])
     {
+        if ($g = $this->disciplineGuard(true)) return $g;
         if ($auth = $this->authorizeStudents(
             ['students_discipline_approve', 'students_discipline_edit'],
             'Insufficient permission to resolve discipline cases'
@@ -2927,9 +2941,11 @@ return $this->badRequest('An internal error occurred.');
         if (!$this->user) {
             return $this->unauthorized('Authentication required');
         }
+        if ($g = $this->disciplineGuard(false)) return $g;
 
         try {
-            return $this->success($this->studentInsightsService->getDisciplineMeta());
+            return $this->success($this->studentInsightsService->getDisciplineMeta()
+                + ['can_manage' => \App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())]);
         } catch (\Exception $e) {
             \App\API\Services\Logger::legacyError('[StudentsController] ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
 return $this->badRequest('An internal error occurred.');
@@ -2944,6 +2960,7 @@ return $this->badRequest('An internal error occurred.');
         if (!$this->user) {
             return $this->unauthorized('Authentication required');
         }
+        if ($g = $this->disciplineGuard(false)) return $g;
 
         try {
             return $this->success($this->studentInsightsService->listDisciplineCases(array_merge($_GET, $data)));
@@ -2961,6 +2978,7 @@ return $this->badRequest('An internal error occurred.');
         if (!$this->user) {
             return $this->unauthorized('Authentication required');
         }
+        if ($g = $this->disciplineGuard(false)) return $g;
 
         $caseId = $id !== null ? (int)$id : null;
         if ($caseId === null) {
@@ -2988,6 +3006,7 @@ return $this->badRequest('An internal error occurred.');
         if (!$this->user) {
             return $this->unauthorized('Authentication required');
         }
+        if ($g = $this->disciplineGuard(true)) return $g;
 
         $caseId = $id !== null ? (int)$id : null;
         if ($caseId === null) {

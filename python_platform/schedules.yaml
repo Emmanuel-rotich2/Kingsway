@@ -797,6 +797,20 @@ jobs:
   secret_env: [ATTENDANCE_WORKER_SECRET]
   payload: {}
   interval: 60
+- name: incident_ticket_sla
+  kind: http
+  endpoint: /api/tickets/process-sla
+  # Same fallback as PHP: its own secret, else COMMUNICATION_WORKER_SECRET.
+  secret_env: [TICKETS_WORKER_SECRET, COMMUNICATION_WORKER_SECRET]
+  payload: {}
+  interval: 120
+- name: ministry_scheduled_messages
+  kind: http
+  endpoint: /api/ministry/process-scheduled
+  # Same fallback as PHP: its own secret, else COMMUNICATION_WORKER_SECRET.
+  secret_env: [MINISTRY_WORKER_SECRET, COMMUNICATION_WORKER_SECRET]
+  payload: {}
+  interval: 300
 - name: kcb_reconciliation
   kind: http
   endpoint: /api/finance/kcb-reconciliation-worker

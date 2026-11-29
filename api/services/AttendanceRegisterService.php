@@ -47,7 +47,35 @@ class AttendanceRegisterService
 
     public function process(?string $date = null, ?string $now = null): array
     {
-        $date = $date ?: date('Y-m-d');
+        $result = $this->processDate($date ?: date('Y-m-d'), $now);
+        if ($date === null) {
+            // The worker runs for today only, so a register left open at the
+            // end of an earlier day would stay 'overdue' forever. Close those
+            // days now: unmarked registers become 'not_marked' and leadership
+            // is told once.
+            $result['closed_earlier_days'] = $this->closeEarlierDays($now);
+        }
+        return $result;
+    }
+
+    /** Earlier school days (last 14) that still have open registers. */
+    private function closeEarlierDays(?string $now): array
+    {
+        $stmt = $this->db->prepare("SELECT DISTINCT register_date FROM attendance_registers
+                                     WHERE register_date < CURDATE() AND register_date >= DATE_SUB(CURDATE(), INTERVAL 14 DAY)
+                                       AND status IN ('scheduled','open','overdue')
+                                     ORDER BY register_date");
+        $stmt->execute();
+        $closed = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $day) {
+            $r = $this->processDate((string) $day, $now, true);
+            $closed[] = ['date' => $day, 'escalations' => $r['escalations'] ?? 0];
+        }
+        return $closed;
+    }
+
+    private function processDate(string $date, ?string $now = null, bool $closingOnly = false): array
+    {
         $now = $now ?: date('Y-m-d H:i:s');
         if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
             throw new \InvalidArgumentException('Invalid attendance date');
@@ -81,7 +109,7 @@ class AttendanceRegisterService
             }
         }
 
-        return $this->notify($date, $now, $registers);
+        return $this->notify($date, $now, $registers, $closingOnly);
     }
 
     public function list(array $filters = []): array
@@ -592,7 +620,7 @@ $existingSql = "SELECT ar.*, ass.code AS session_code,
         $stmt = $this->db->prepare("SELECT {$column} FROM attendance_registers WHERE id=?"); $stmt->execute([$id]); return (string)$stmt->fetchColumn();
     }
 
-    private function notify(string $date, string $now, int $registers): array
+    private function notify(string $date, string $now, int $registers, bool $closingOnly = false): array
     {
         $service = new NotificationService($this->db); $reminders = 0; $escalations = 0;
         $q = $this->db->prepare("SELECT ar.*, ass.name AS session_name, CONCAT(COALESCE(csd.class_name,''),' - ',COALESCE(csd.stream_name,'')) AS stream_name
@@ -602,19 +630,37 @@ $existingSql = "SELECT ar.*, ass.code AS session_code,
         $q->execute([$date]);
         foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $nowTs = strtotime($now);
-            if ($r['assigned_staff_id'] && $nowTs >= strtotime($r['opens_at']) && empty($r['reminder_sent_at'])) {
+            if (!$closingOnly && $r['assigned_staff_id'] && $nowTs >= strtotime($r['opens_at']) && empty($r['reminder_sent_at'])) {
                 $service->push('staff:' . (int)$r['assigned_staff_id'], 'attendance_register', 'Attendance register due',
-                    "Mark {$r['session_name']} attendance for {$r['stream_name']}.", 'high', ['reference_type'=>'attendance_register','reference_id'=>(int)$r['id'],'reminder_window'=>'due','action_url'=>'home.php?route=attendance']);
+                    "Mark {$r['session_name']} attendance for {$r['stream_name']}.", 'high', ['reference_type'=>'attendance_register','reference_id'=>(int)$r['id'],'reminder_window'=>'due','action_url'=>'home.php?route=class_mark_attendance']);
                 $this->db->prepare("UPDATE attendance_registers SET reminder_sent_at=NOW() WHERE id=?")->execute([(int)$r['id']]); $reminders++; $this->event((int)$r['id'], 'reminder');
             }
-            if (in_array($r['status'], ['overdue', 'not_marked'], true) && empty($r['escalation_sent_at']) && ($r['status'] === 'not_marked' || $nowTs >= strtotime($r['overdue_at']))) {
-                $label = $r['status'] === 'not_marked' ? 'Attendance not marked' : 'Overdue attendance register';
+            // Overdue: one escalation while the day runs. Never marked: one
+            // final notice when the day has ended, even if the overdue
+            // escalation already went out (recorded as the 'closed' event).
+            $overdueDue = $r['status'] === 'overdue' && empty($r['escalation_sent_at']) && $nowTs >= strtotime($r['overdue_at']);
+            $finalDue = $r['status'] === 'not_marked' && !$this->hasEvent((int) $r['id'], 'closed');
+            if ($overdueDue || $finalDue) {
+                $notMarked = $r['status'] === 'not_marked';
+                $label = $notMarked ? 'Attendance not marked' : 'Overdue attendance register';
+                $when = date('D j M', strtotime($r['register_date']));
+                $body = $notMarked
+                    ? "{$r['session_name']} for {$r['stream_name']} on {$when} was never marked. It can still be marked from the register."
+                    : "{$r['session_name']} for {$r['stream_name']} is overdue and not yet marked.";
                 $service->push(['role:School Administrator', 'role:Headteacher', 'role:Deputy Head - Academic', 'role:Director'], 'attendance_register', $label,
-                    "{$r['session_name']} for {$r['stream_name']} was not marked before the attendance day ended.", 'high', ['reference_type'=>'attendance_register','reference_id'=>(int)$r['id'],'reminder_window'=>'escalated','action_url'=>'home.php?route=attendance']);
-                $this->db->prepare("UPDATE attendance_registers SET escalation_sent_at=NOW() WHERE id=?")->execute([(int)$r['id']]); $escalations++; $this->event((int)$r['id'], 'escalated');
+                    $body, 'high', ['reference_type'=>'attendance_register','reference_id'=>(int)$r['id'],'reminder_window'=>'escalated','action_url'=>'home.php?route=view_attendance']);
+                $this->db->prepare("UPDATE attendance_registers SET escalation_sent_at=COALESCE(escalation_sent_at, NOW()) WHERE id=?")->execute([(int)$r['id']]); $escalations++;
+                $this->event((int)$r['id'], $notMarked ? 'closed' : 'escalated');
             }
         }
         return ['date'=>$date, 'registers'=>$registers, 'reminders'=>$reminders, 'escalations'=>$escalations];
+    }
+
+    private function hasEvent(int $id, string $type): bool
+    {
+        $s = $this->db->prepare('SELECT 1 FROM attendance_register_events WHERE register_id = ? AND event_type = ? LIMIT 1');
+        $s->execute([$id, $type]);
+        return (bool) $s->fetchColumn();
     }
 
     private function event(int $id, string $type): void

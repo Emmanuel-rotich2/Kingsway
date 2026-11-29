@@ -383,6 +383,7 @@ const ClassAttendanceHistoryController = {
   },
 };
 
-document.addEventListener('DOMContentLoaded', () => ClassAttendanceHistoryController.init());
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => ClassAttendanceHistoryController.init());
+else ClassAttendanceHistoryController.init();
 
 window.ClassAttendanceHistoryController = ClassAttendanceHistoryController;

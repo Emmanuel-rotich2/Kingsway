@@ -23,6 +23,8 @@ return [
     // =========================================================================
     2 => [
         ['label' => 'Dashboard', 'url' => 'system_administrator_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        // SUPPORT — system-domain tickets (bugs, failures, access) come here.
+        ['label' => 'Support Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-life-ring', 'subitems' => []],
 
         [
             'label' => 'Users & Roles',
@@ -159,6 +161,9 @@ return [
     // =========================================================================
     3 => [
         ['label' => 'Dashboard', 'url' => 'director_owner_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        // INCIDENTS — every school ticket; emergencies come to the Director too.
+        ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-ticket-alt', 'subitems' => []],
+        ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline', 'icon' => 'fas fa-flag', 'subitems' => []],
 
         // SECURITY — oversight of the gate and of security incidents.
         [
@@ -233,6 +238,7 @@ return [
                 ['label' => 'Performance Overview', 'url' => 'student_performance'],
                 ['label' => 'Class Records', 'url' => 'class_records'],   // class x year x learning area x term, and the cohort over the years
                 ['label' => 'Discipline Overview', 'url' => 'discipline_cases'],
+                ['label' => 'Staff Discipline Cases', 'url' => 'staff_discipline'],
                 ['label' => 'Special Needs', 'url' => 'special_needs'],
                 ['label' => 'Student Leadership', 'url' => 'student_leadership'],
                 ['label' => 'Alumni Management', 'url' => 'alumni_management'],
@@ -450,7 +456,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -690,6 +697,7 @@ return [
             'icon' => 'fas fa-gavel',
             'subitems' => [
                 ['label' => 'Discipline Cases', 'url' => 'discipline_cases'],
+                ['label' => 'Staff Discipline Cases', 'url' => 'staff_discipline'],
                 ['label' => 'Parent Notifications', 'url' => 'send_parent_notifications'],
             ]
         ],
@@ -781,7 +789,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
         ['label' => 'QR Scanner', 'url' => 'qr-scanner', 'icon' => 'fas fa-qrcode', 'subitems' => []],
@@ -885,6 +894,7 @@ return [
                 ['label' => 'Performance Overview', 'url' => 'student_performance'],
                 ['label' => 'Class Records', 'url' => 'class_records'],   // class x year x learning area x term, and the cohort over the years
                 ['label' => 'Discipline Cases', 'url' => 'discipline_cases'],
+                ['label' => 'Staff Discipline Cases', 'url' => 'staff_discipline'],
                 ['label' => 'Counseling', 'url' => 'student_counseling'],
                 ['label' => 'Special Needs', 'url' => 'special_needs'],
                 ['label' => 'Health Records', 'url' => 'student_health'],
@@ -1139,7 +1149,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -1321,7 +1332,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -1455,7 +1467,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -1488,7 +1501,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -1615,7 +1629,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -1736,7 +1751,6 @@ return [
             'subitems' => [
                 ['label' => 'Asset Purchases', 'url' => 'asset_purchases'],
                 ['label' => 'Depreciation', 'url' => 'depreciation'],
-                ['label' => 'Inventory Expenses', 'url' => 'inventory_expenses'],
             ]
         ],
 
@@ -1769,7 +1783,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -1848,7 +1863,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
         [
@@ -1902,7 +1918,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
         [
@@ -1935,7 +1952,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -2078,7 +2096,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -2123,7 +2142,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -2223,7 +2243,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -2249,7 +2270,8 @@ return [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
 
@@ -2350,7 +2372,8 @@ return [
         ['label' => 'My Attendance', 'url' => 'my_attendance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],
         ['label' => 'Leave Requests', 'url' => 'staff_leave', 'icon' => 'fas fa-calendar-check', 'subitems' => []],
         ['label' => 'Payslips & P9', 'url' => 'detailed_payslip', 'icon' => 'fas fa-file-invoice', 'subitems' => []],
-        ['label' => 'Report an Incident', 'url' => 'my_incident_reports', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline', 'icon' => 'fas fa-flag', 'subitems' => []],
         [
             'label' => 'Kitchen',
             'url' => null,
@@ -2376,7 +2399,8 @@ return [
         ['label' => 'My Attendance', 'url' => 'my_attendance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],
         ['label' => 'Leave Requests', 'url' => 'staff_leave', 'icon' => 'fas fa-calendar-check', 'subitems' => []],
         ['label' => 'Payslips & P9', 'url' => 'detailed_payslip', 'icon' => 'fas fa-file-invoice', 'subitems' => []],
-        ['label' => 'Report an Incident', 'url' => 'my_incident_reports', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline', 'icon' => 'fas fa-flag', 'subitems' => []],
         // GATE — the security post: visitors, exeats at the gate, gate log
         // and security incidents (Permissions & Exeats are approved by the
         // office; the gate desk lets learners out against an approved one).
@@ -2406,7 +2430,8 @@ return [
         ['label' => 'My Attendance', 'url' => 'my_attendance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],
         ['label' => 'Leave Requests', 'url' => 'staff_leave', 'icon' => 'fas fa-calendar-check', 'subitems' => []],
         ['label' => 'Payslips & P9', 'url' => 'detailed_payslip', 'icon' => 'fas fa-file-invoice', 'subitems' => []],
-        ['label' => 'Report an Incident', 'url' => 'my_incident_reports', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline', 'icon' => 'fas fa-flag', 'subitems' => []],
         ['label' => 'Announcements', 'url' => 'manage_announcements', 'icon' => 'fas fa-bullhorn', 'subitems' => []],
         ['label' => 'My Messages', 'url' => 'communications/messages_inbox', 'icon' => 'fas fa-comments', 'subitems' => []],
         ['label' => 'School Calendar', 'url' => 'academic_calendar', 'icon' => 'fas fa-calendar-alt', 'subitems' => []],
@@ -2467,6 +2492,7 @@ return [
             'icon' => 'fas fa-gavel',
             'subitems' => [
                 ['label' => 'All Cases', 'url' => 'discipline_cases'],
+                ['label' => 'Staff Cases', 'url' => 'staff_discipline'],
                 ['label' => 'Log New Case', 'url' => 'log_discipline_case'],
                 ['label' => 'Open Cases', 'url' => 'pending_discipline_cases'],
                 ['label' => 'Suspensions / Expulsions', 'url' => 'suspensions_expulsions'],
@@ -2552,7 +2578,8 @@ return [
             'subitems' => [
                 ['label' => 'My Payslip', 'url' => 'detailed_payslip'],
                 ['label' => 'Leave Requests', 'url' => 'staff_leave'],
-                ['label' => 'Report an Incident', 'url' => 'my_incident_reports'],
+                ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets'],
+                ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
                 ['label' => 'My Attendance', 'url' => 'my_attendance'],
             ]
         ],
@@ -2604,7 +2631,8 @@ return [
         ['label' => 'My Attendance', 'url' => 'my_attendance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],
         ['label' => 'Leave Requests', 'url' => 'staff_leave', 'icon' => 'fas fa-calendar-check', 'subitems' => []],
         ['label' => 'Payslips & P9', 'url' => 'detailed_payslip', 'icon' => 'fas fa-file-invoice', 'subitems' => []],
-        ['label' => 'Report an Incident', 'url' => 'my_incident_reports', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Incidents & Tickets', 'url' => 'incident_tickets', 'icon' => 'fas fa-exclamation-triangle', 'subitems' => []],
+        ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline', 'icon' => 'fas fa-flag', 'subitems' => []],
         ['label' => 'Announcements', 'url' => 'manage_announcements', 'icon' => 'fas fa-bullhorn', 'subitems' => []],
         ['label' => 'My Messages', 'url' => 'communications/messages_inbox', 'icon' => 'fas fa-comments', 'subitems' => []],
         ['label' => 'School Calendar', 'url' => 'academic_calendar', 'icon' => 'fas fa-calendar-alt', 'subitems' => []],

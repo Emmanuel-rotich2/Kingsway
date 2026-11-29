@@ -1096,7 +1096,7 @@ return $this->serverError('An internal error occurred.');
     public function postLeavesApply($id = null, $data = [], $segments = [])
     {
         if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
-        if (!$this->access->allows('staff.leave.manage', ['system administrator','school administrator'])) {
+        if (!$this->canFileLeaveOnBehalf() || empty($data['staff_id'])) {
             try {
                 $this->access->require('staff.leave.request');
             } catch (RuntimeException $error) {
@@ -1114,7 +1114,8 @@ return $this->serverError('An internal error occurred.');
      */
     public function putLeavesUpdateStatus($id = null, $data = [], $segments = [])
     {
-        if ($denied = $this->guardStaffDomain('staff.leave.approve', ['director','headteacher','school administrator'])) return $denied;
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if (!$this->canDecideLeave()) return $this->forbidden('Only the School Administrator or the Director can approve or reject leave.');
         $leaveId = $id ?? $data['leave_id'] ?? null;
         if (!$leaveId) {
             return $this->badRequest('Leave ID is required');
@@ -1129,7 +1130,13 @@ return $this->serverError('An internal error occurred.');
      */
     public function postLeaveInitiateRequest($id = null, $data = [], $segments = [])
     {
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
         $staffId = $data['staff_id'] ?? null;
+        // Starting a leave workflow for someone else is the Headteacher's,
+        // a Deputy's or management's job; anyone else only for themselves.
+        if ($staffId && (int) $staffId !== (int) $this->access->staffId() && !$this->canFileLeaveOnBehalf()) {
+            return $this->forbidden('You can request leave for yourself only.');
+        }
         
         if (!$staffId) {
             return $this->badRequest('Staff ID is required');
@@ -2337,14 +2344,32 @@ return $this->badRequest('An internal error occurred.');
     }
 
     /** GET /api/staff/leave-requests — admin scope or own records */
+    // Leave decisions belong to the School Administrator and the Director only.
+    // The Headteacher and Deputies may file (recommend) a request on a staff
+    // member's behalf. Everyone else requests and follows their own leave.
+    private const LEAVE_DECIDE_ROLES = [3, 4];
+    private const LEAVE_ON_BEHALF_ROLES = [3, 4, 5, 6, 63];
+
+    private function leaveRoles(): array { return array_map('intval', (array) $this->getUserRoleIds()); }
+    private function canDecideLeave(): bool { return (bool) array_intersect($this->leaveRoles(), self::LEAVE_DECIDE_ROLES); }
+    private function canFileLeaveOnBehalf(): bool { return (bool) array_intersect($this->leaveRoles(), self::LEAVE_ON_BEHALF_ROLES); }
+
     public function getLeaveRequests($id = null, $data = [], $segments = [])
     {
         if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
         $filters = $_GET;
-        if (!$this->access->allows('staff.leave.manage', ['system administrator','school administrator','headteacher','director'])) {
+        if (!$this->canDecideLeave()) {
+            // Own requests, plus (for the Headteacher and Deputies) the ones they filed.
             $filters['staff_id'] = $this->access->staffId();
+            if ($this->canFileLeaveOnBehalf()) $filters['or_requested_by'] = $this->access->userId();
         }
-        return $this->handleResponse($this->leaveManager->getLeaveHistory($filters));
+        $result = $this->leaveManager->getLeaveHistory($filters);
+        if (is_array($result) && isset($result['data']) && is_array($result['data'])) {
+            $result['data'] = ['leave_records' => $result['data'], 'can' => [
+                'decide' => $this->canDecideLeave(), 'on_behalf' => $this->canFileLeaveOnBehalf(), 'suspend' => $this->canDecideLeave(),
+            ]];
+        }
+        return $this->handleResponse($result);
     }
 
     /** GET /api/staff/leave-balance — authenticated staff member's own balance. */
@@ -2360,30 +2385,71 @@ return $this->badRequest('An internal error occurred.');
         return $this->handleResponse($this->leaveManager->getLeaveBalance($staffId));
     }
 
-    /** POST /api/staff/leave-requests */
+    /** POST /api/staff/leave-requests — request leave, file on behalf, or (management) place on leave. */
     public function postLeaveRequests($id = null, $data = [], $segments = [])
     {
         if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
         $ownId = $this->access->staffId();
-        if (!$ownId) return $this->forbidden('No staff profile is linked to this account');
-        if (!$this->access->allows('staff.leave.manage', ['system administrator','school administrator'])) {
+        $target = (int) ($data['staff_id'] ?? 0);
+        $data['requested_by'] = $this->access->userId();
+        if ($target && $target !== (int) $ownId) {
+            if (!$this->canFileLeaveOnBehalf()) {
+                return $this->forbidden('You can request leave for yourself only. The Headteacher, a Deputy or the School Administrator can file it on your behalf.');
+            }
+            $data['on_behalf'] = 1;
+        } else {
+            if (!$ownId) return $this->forbidden('No staff profile is linked to this account');
             $data['staff_id'] = $ownId;
+            $data['on_behalf'] = 0;
+        }
+        // Placing a staff member on leave (approved at once, no request) is
+        // for the School Administrator and Director only.
+        $data['placed_by_management'] = !empty($data['place_directly']) && $this->canDecideLeave() ? 1 : 0;
+        if (!empty($data['place_directly']) && !$data['placed_by_management']) {
+            return $this->forbidden('Only the School Administrator or the Director can place a staff member on leave.');
         }
         $result = $this->leaveManager->createLeaveRequest($data);
-        $this->access->audit('create_leave_request', 'staff', (int)$data['staff_id'], null, $data);
+        $this->access->audit('create_leave_request', 'staff', (int) $data['staff_id'], null, $data);
         return $this->handleResponse($result);
     }
 
-    /** PUT /api/staff/leave-requests/{id}/status */
+    /** PUT /api/staff/leave-requests-status/{id} — approve or reject (School Administrator / Director). */
     public function putLeaveRequestsStatus($id = null, $data = [], $segments = [])
     {
-        if ($denied = $this->guardStaffDomain('staff.leave.approve', ['director','headteacher','school administrator'])) return $denied;
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if (!$this->canDecideLeave()) return $this->forbidden('Only the School Administrator or the Director can approve or reject leave.');
         $leaveId = (int)($id ?? $data['id'] ?? 0);
         if (!$leaveId) return $this->badRequest('Leave request ID is required');
         $data['approved_by'] = $this->access->userId();
         $result = $this->leaveManager->updateLeaveStatus($leaveId, $data);
         $this->access->audit('update_leave_status', 'leave_request', $leaveId, null, $data);
         return $this->handleResponse($result);
+    }
+
+    /** GET /api/staff/suspensions — School Administrator / Director. */
+    public function getSuspensions($id = null, $data = [], $segments = [])
+    {
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if (!$this->canDecideLeave()) return $this->forbidden('Suspensions are managed by the School Administrator and the Director.');
+        return $this->success(['suspensions' => (new \App\API\Services\StaffSuspensionService(\App\Database\Database::getInstance()->getConnection()))->list($_GET['status'] ?? null)]);
+    }
+
+    /** POST /api/staff/suspensions — suspend a staff member for a period. */
+    public function postSuspensions($id = null, $data = [], $segments = [])
+    {
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if (!$this->canDecideLeave()) return $this->forbidden('Only the School Administrator or the Director can suspend a staff member.');
+        try { return $this->success((new \App\API\Services\StaffSuspensionService(\App\Database\Database::getInstance()->getConnection()))->suspend((array) $data, (int) $this->access->userId()), 'Staff member suspended'); }
+        catch (\RuntimeException $e) { return $this->badRequest($e->getMessage()); }
+    }
+
+    /** POST /api/staff/suspensions-lift/{id} — lift a suspension early. */
+    public function postSuspensionsLift($id = null, $data = [], $segments = [])
+    {
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if (!$this->canDecideLeave()) return $this->forbidden('Only the School Administrator or the Director can lift a suspension.');
+        try { return $this->success((new \App\API\Services\StaffSuspensionService(\App\Database\Database::getInstance()->getConnection()))->lift((int) $id, $data['reason'] ?? null, (int) $this->access->userId()), 'Suspension lifted'); }
+        catch (\RuntimeException $e) { return $this->badRequest($e->getMessage()); }
     }
 
 

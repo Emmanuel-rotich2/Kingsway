@@ -124,6 +124,9 @@ const DisciplineCasesController = {
       this.state.streams = data.streams || [];
       this.state.academicYears = data.academic_years || [];
       this.state.terms = data.terms || [];
+      // Only the Deputy Head (Discipline) changes cases; the Director, School
+      // Administrator and Headteacher read them (the server enforces this).
+      this.state.canManage = Boolean(data.can_manage);
 
 
       this.fillSelect(this.ui.academicYearFilter, this.state.academicYears, "All Years");
@@ -322,10 +325,8 @@ const DisciplineCasesController = {
     this.ui.caseDescription.textContent = caseData.description || "-";
     this.ui.actionTaken.textContent = caseData.action_taken || "-";
 
-    // Show actions card if user has permission
-    if (window.AuthContext && (window.AuthContext.hasPermission('discipline_edit') || window.AuthContext.hasPermission('discipline_resolve'))) {
-      this.ui.actionsCard.style.display = 'block';
-    }
+    // Only the Deputy Head (Discipline) updates a case.
+    this.ui.actionsCard.style.display = this.state.canManage ? 'block' : 'none';
   },
 
   async updateCase() {

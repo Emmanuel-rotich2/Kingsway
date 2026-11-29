@@ -1,395 +1,158 @@
+/**
+ * Bursar (Accountant) dashboard — one call to /api/finance/bursar-dashboard
+ * for the chosen year and term. Changing either reloads at once.
+ */
 (() => {
-    const unwrap = (response) => {
-        let value = response;
-        for (let depth = 0; depth < 4; depth += 1) {
-            if (
-                value
-                && typeof value === 'object'
-                && !Array.isArray(value)
-                && Object.prototype.hasOwnProperty.call(value, 'data')
-            ) {
-                value = value.data;
-                continue;
-            }
-            break;
-        }
-        return value;
-    };
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => { const d = document.createElement('div'); d.textContent = String(v ?? ''); return d.innerHTML; };
+  const ksh = (n) => `Ksh ${Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 0 })}`;
+  const num = (n) => Number(n || 0).toLocaleString('en-KE', { maximumFractionDigits: 0 });
+  const pct = (part, whole) => (whole > 0 ? `${Math.round((part * 100) / whole)}%` : '0%');
+  const day = (d) => { const x = new Date(String(d).replace(' ', 'T')); return isNaN(x) ? esc(d) : x.toLocaleDateString('en-KE', { day: 'numeric', month: 'short', year: 'numeric' }); };
+  const unwrap = (r) => { let v = r; for (let i = 0; i < 3 && v && typeof v === 'object' && !Array.isArray(v) && 'data' in v; i += 1) v = v.data; return v || {}; };
+  const AGE_COLOURS = ['#33b99a', '#0d8a8a', '#3a8ee6', '#0f2d52'];
+  const METHOD_COLOURS = ['#33b99a', '#0d8a8a', '#3a8ee6', '#1f6fd1', '#0f2d52'];
 
-    const controller = DashboardBaseController.create({
-        controllerName: 'SchoolAccountantDashboardController',
-        rootId: 'accountantDashboard',
-        refreshButtonId: 'accountantDashboardRefresh',
-        stateId: 'accountantDashboardState',
-        scopeId: 'accountantDashboardScope',
-        lastUpdatedId: 'accountantDashboardLastUpdated',
+  const Dash = {
+    data: null, charts: {}, base: window.APP_BASE || '',
 
-        viewSpec: { entity: 'dashboards', view: 'school-accountant-references', input: (filters) => filters },
+    async init() {
+      const root = $('accountantDashboard');
+      if (!root || root.dataset.ready) return;
+      root.dataset.ready = '1';
+      if (window.AuthContext?.ready) await window.AuthContext.ready();
+      $('bdYear').addEventListener('change', () => this.load({ academic_year_id: $('bdYear').value }));
+      $('bdTerm').addEventListener('change', () => this.load({ academic_year_id: $('bdYear').value, term_id: $('bdTerm').value }));
+      $('bdCsv').addEventListener('click', () => this.csv());
+      $('bdPrint').addEventListener('click', () => window.print());
+      this.load({});
+    },
 
-        composeFromSources(sources = {}, ctrl, filters = {}) {
-            const period = filters.period;
-            const financial = sources.financial || {};
-            const paymentFeed = sources.payments || {};
-            const defaulterFeed = sources.defaulters || {};
-            const unmatchedFeed = sources.unmatched || {};
-            const fees = financial.fees || {};
-            const collections = financial.collections || {};
-            const payments = financial.payments || {};
-            const budget = financial.budget || {};
-            const expenses = financial.expenses || {};
-            const trends = Array.isArray(paymentFeed.trends)
-                ? paymentFeed.trends
-                : [];
-            const methods = Array.isArray(payments.by_method)
-                ? payments.by_method
-                : [];
-            const methodTotal = (names) => methods
-                .filter((row) => names.includes(String(row.payment_method || row.method || '').toLowerCase()))
-                .reduce((sum, row) => sum + Number(row.total_amount || 0), 0);
-            const methodCount = (names) => methods
-                .filter((row) => names.includes(String(row.payment_method || row.method || '').toLowerCase()))
-                .reduce((sum, row) => sum + Number(row.transaction_count || 0), 0);
-            const recentTransactions = (Array.isArray(paymentFeed.recent_transactions)
-                ? paymentFeed.recent_transactions
-                : []).map((row) => ({
-                    ...row,
-                    payment_method: row.payment_method || row.method || '—'
-                }));
-            const histogramBands = [
-                { label: 'Below KES 1,000', min: 0, max: 1000 },
-                { label: 'KES 1,000–4,999', min: 1000, max: 5000 },
-                { label: 'KES 5,000–9,999', min: 5000, max: 10000 },
-                { label: 'KES 10,000–19,999', min: 10000, max: 20000 },
-                { label: 'KES 20,000+', min: 20000, max: Infinity }
-            ];
+    async load(params) {
+      Object.keys(params).forEach((k) => { if (!params[k]) delete params[k]; });
+      $('bdError').hidden = true;
+      try {
+        this.data = unwrap(await window.API.apiCall('/finance/bursar-dashboard', 'GET', null, params, { checkPermission: false }));
+        this.render();
+      } catch (e) {
+        $('bdError').hidden = false;
+        $('bdError').textContent = e.message || 'The dashboard could not be loaded.';
+      }
+    },
 
-            // The default scope is the CURRENT TERM (the school's operating
-            // period), not a rolling week/month — the term is what an
-            // accountant reconciles against.
-            const periodKey = period || 'term';
-            const collectedByPeriod = {
-                today: Number(collections.today_total || 0),
-                week: Number(collections.week_total || 0),
-                month: Number(collections.month_total || 0),
-                term: Number(fees.term_collected || 0),
-                year: Number(fees.total_collected || 0)
-            };
-            const countByPeriod = {
-                today: Number(collections.today_count || 0),
-                week: Number(collections.week_count || 0),
-                month: Number(collections.month_count || 0),
-                term: Number(fees.term_collected_count || collections.month_count || 0),
-                year: Number(fees.total_collected_count || collections.month_count || 0)
-            };
+    render() {
+      const d = this.data;
+      $('bdYear').innerHTML = (d.years || []).map((y) => `<option value="${y.id}" ${d.year && y.id === d.year.id ? 'selected' : ''}>Academic year ${esc(y.code)}</option>`).join('');
+      $('bdTerm').innerHTML = (d.terms || []).map((t) => `<option value="${t.id}" ${d.term && t.id === d.term.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('') || '<option value="">No terms</option>';
+      $('bdTermLabel').textContent = d.term ? `for ${d.term.name}` : '';
+      const k = d.kpis || {};
+      $('bdBilled').textContent = ksh(k.billed);
+      $('bdAllocated').textContent = ksh(k.allocated);
+      $('bdCash').textContent = ksh(k.cash_received);
+      $('bdOutstanding').textContent = ksh(k.outstanding);
+      $('bdCredit').textContent = ksh(k.credit);
+      $('bdMpesa').textContent = `${num(k.mpesa_exceptions)} (${ksh(k.mpesa_exceptions_amount)})`;
+      this.renderAttention();
+      this.renderDaily();
+      this.renderDonut('age', (d.ageing || []).map((a, i) => ({ label: a.label, value: a.amount, colour: AGE_COLOURS[i], extra: `${a.learners} learners` })));
+      this.renderDonut('method', (d.methods || []).map((m, i) => ({ label: m.method, value: m.amount, colour: METHOD_COLOURS[i], extra: `${m.count} receipts` })));
+      this.renderClasses();
+      this.renderExceptions();
+      this.renderOverdue();
+    },
 
-            return {
-                meta: {
-                    scope_label: fees.current_term_name
-                        || (financial.academic_year
-                            ? `Academic year ${financial.academic_year}`
-                            : 'Finance')
-                },
-                cards: {
-                    current_term_collected: collectedByPeriod[periodKey] ?? collectedByPeriod.month,
-                    total_outstanding: Number(fees.total_outstanding || 0),
-                    mpesa_total: methodTotal(['mpesa', 'm-pesa']),
-                    bank_total: methodTotal(['bank', 'bank_transfer', 'bank transfer']),
-                    cash_total: methodTotal(['cash']),
-                    unreconciled_count: Array.isArray(unmatchedFeed.transactions)
-                        ? unmatchedFeed.transactions.length
-                        : Number(payments.unreconciled_count || 0),
-                    month_count: countByPeriod[periodKey] ?? countByPeriod.month,
-                    defaulters_count: Number(fees.defaulters_count || 0),
-                    mpesa_count: methodCount(['mpesa', 'm-pesa']),
-                    bank_count: methodCount(['bank', 'bank_transfer', 'bank transfer']),
-                    cash_count: methodCount(['cash'])
-                },
-                charts: {
-                    collection_trend: {
-                        labels: trends.map((r) => r.month || 'Unknown'),
-                        datasets: [{
-                            label: 'Collections',
-                            data: trends.map((r) => Number(r.total_collected || 0)),
-                            borderColor: '#2563eb',
-                            backgroundColor: 'rgba(37, 99, 235, 0.14)',
-                            pointBackgroundColor: '#2563eb',
-                            fill: true,
-                            tension: 0.35
-                        }]
-                    },
-                    payment_methods: {
-                        labels: methods.map((r) => r.payment_method || 'Other'),
-                        datasets: [{
-                            label: 'Payments',
-                            data: methods.map((r) => Number(r.total_amount || 0)),
-                            backgroundColor: ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444']
-                        }]
-                    },
-                    by_period: {
-                        labels: ['Today', 'This week', 'This month', 'Current term', 'Academic year'],
-                        datasets: [{
-                            label: 'Collected',
-                            data: [
-                                Number(collections.today_total || 0),
-                                Number(collections.week_total || 0),
-                                Number(collections.month_total || 0),
-                                Number(fees.term_collected || 0),
-                                Number(fees.total_collected || 0)
-                            ],
-                            backgroundColor: '#7c3aed',
-                            borderRadius: 5
-                        }]
-                    },
-                    fee_status: {
-                        labels: ['Collected', 'Outstanding'],
-                        datasets: [{
-                            label: 'Fee position',
-                            data: [
-                                Number(fees.total_collected || 0),
-                                Number(fees.total_outstanding || 0)
-                            ],
-                            backgroundColor: ['#10b981', '#ef4444']
-                        }]
-                    },
-                    payment_histogram: {
-                        labels: histogramBands.map((band) => band.label),
-                        datasets: [{
-                            label: 'Recent transactions',
-                            data: histogramBands.map((band) => recentTransactions.filter((transaction) => {
-                                const amount = Number(transaction.amount || 0);
-                                return amount >= band.min && amount < band.max;
-                            }).length),
-                            backgroundColor: '#0ea5e9',
-                            borderRadius: 4,
-                            barPercentage: 1,
-                            categoryPercentage: 1
-                        }]
-                    }
-                },
-                tables: {
-                    recent_transactions: recentTransactions,
-                    unreconciled: Array.isArray(unmatchedFeed.transactions)
-                        ? unmatchedFeed.transactions
-                        : [],
-                    defaulters: (Array.isArray(defaulterFeed.top_defaulters)
-                        ? defaulterFeed.top_defaulters
-                        : []).map((row) => ({
-                            ...row,
-                            amount_owed: Number(row.balance || 0)
-                        }))
-                },
-                widgets: {
-                    budget: {
-                        allocated: Number(budget.total_allocated || 0),
-                        spent: Number(budget.total_spent || 0),
-                        rate: Number(budget.utilization_rate || 0)
-                    },
-                    expenses: {
-                        count: Number(expenses.total_count || 0),
-                        pending: Number(expenses.pending_count || 0),
-                        amount: Number(expenses.total_amount || 0)
-                    },
-                    reconciliation: {
-                        rate: Number(payments.reconciliation_rate || 0),
-                        unmatched: Number(payments.unreconciled_count || 0),
-                        amount: Number(payments.unreconciled_total || 0)
-                    }
-                }
-            };
-        },
+    renderAttention() {
+      const a = this.data.attention || {};
+      const items = [];
+      const ex = a.mpesa_exceptions || {};
+      if (ex.count) items.push({ icon: 'bi-phone', title: `${num(ex.count)} M-Pesa exception${ex.count === 1 ? '' : 's'}`, text: `${ksh(ex.amount)} not linked to a learner. Triage before allocating.`, route: 'unmatched_payments' });
+      if (a.overdue_learners) items.push({ icon: 'bi-people', title: `${num(a.overdue_learners)} learners`, text: 'with overdue fees this term', route: 'students_with_balance' });
+      if (a.allocated_above_cash > 0) items.push({ icon: 'bi-exclamation-triangle-fill', title: 'Allocation and cash received differ', text: `${ksh(a.allocated_above_cash)} paid to this term's fees has no cash receipt in the term (paid earlier or carried forward). Confirm before reporting.`, route: 'manage_payments' });
+      const lead = items.length
+        ? `<div><i class="bi bi-exclamation-circle-fill bd-ic" aria-hidden="true"></i></div><div><b>Needs attention</b><small>${items.length === 1 ? 'One item needs' : `${items.length} items need`} your action</small></div>`
+        : '<div><i class="bi bi-check-circle-fill bd-ic" aria-hidden="true"></i></div><div><b>Nothing needs attention</b><small>Payments are matched and nothing is overdue.</small></div>';
+      $('bdAttention').innerHTML = `<div class="${items.length ? '' : 'bd-ok'}">${lead}</div>` + items.map((i) =>
+        `<a class="bd-attn-item" href="${esc(this.base)}/home.php?route=${i.route}"><i class="bi ${i.icon} bd-ic" aria-hidden="true"></i><div><b>${esc(i.title)}</b><small>${esc(i.text)}</small></div><i class="bi bi-chevron-right" aria-hidden="true"></i></a>`).join('');
+      $('bdAttention').style.gridTemplateColumns = `repeat(${Math.min(4, items.length + 1)}, minmax(0, 1fr))`;
+    },
 
-        async apiMethod(filters = {}) {
-            const [financialResponse, paymentsResponse, defaultersResponse, unmatchedResponse] = await Promise.all([
-                window.API.dashboard.getAccountantFinancial(filters),
-                window.API.dashboard.getAccountantPayments({ ...filters, limit: 15 }),
-                window.API.dashboard.getAccountantFinancial({ ...filters, pivot: 'top-defaulters', limit: 10 }),
-                window.API.dashboard.getAccountantUnmatchedPayments({ ...filters, limit: 20 })
-            ]);
+    chart(id, config) {
+      if (this.charts[id]) this.charts[id].destroy();
+      if (typeof window.Chart !== 'function') return;
+      this.charts[id] = new window.Chart($(id), config);
+    },
 
-            return this.composeFromSources({
-                financial: unwrap(financialResponse),
-                payments: unwrap(paymentsResponse),
-                defaulters: unwrap(defaultersResponse),
-                unmatched: unwrap(unmatchedResponse)
-            }, this, filters);
-        },
+    renderDaily() {
+      const daily = this.data.daily || {};
+      const days = daily.days || [];
+      const total = days.reduce((s, x) => s + Number(x.amount || 0), 0);
+      const target = daily.target_per_day;
+      $('bdDailyEmpty').hidden = total > 0;
+      $('bdTargetNote').textContent = target
+        ? `Target ${ksh(target)} a day: what must come in each day to clear the outstanding balance by closing day (${this.data.term?.days_left} days left).`
+        : 'The term has closed, so there is no daily target.';
+      const datasets = [{ type: 'bar', label: 'Daily collections', data: days.map((x) => x.amount), backgroundColor: '#33b99a', borderRadius: 2, maxBarThickness: 14 }];
+      if (target) datasets.push({ type: 'line', label: `Target (${ksh(target)}/day)`, data: days.map(() => target), borderColor: '#3a8ee6', borderDash: [6, 4], borderWidth: 1.5, pointRadius: 0 });
+      this.chart('bdDailyChart', {
+        data: { labels: days.map((x) => new Date(`${x.date}T00:00:00`).toLocaleDateString('en-KE', { day: 'numeric', month: 'short' })), datasets },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'top', align: 'end', labels: { boxWidth: 10, usePointStyle: true } },
+          tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${ksh(c.raw)}` } } },
+          scales: { y: { beginAtZero: true, ticks: { callback: (v) => (v >= 1000 ? `${v / 1000}K` : v) }, grid: { color: '#eef2f6' } }, x: { grid: { display: false }, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10 } } } },
+      });
+    },
 
-        cards: [
-            {
-                id: 'accCollected',
-                path: 'cards.current_term_collected',
-                format: 'currency',
-                subtitleId: 'accCollectedSub',
-                subtitle: (d) => `${Number(d.cards?.month_count || 0)} transactions this period`
-            },
-            {
-                id: 'accOutstanding',
-                path: 'cards.total_outstanding',
-                format: 'currency',
-                subtitleId: 'accOutstandingSub',
-                subtitle: (d) => `${Number(d.cards?.defaulters_count || 0)} students with arrears`
-            },
-            {
-                id: 'accMpesa',
-                path: 'cards.mpesa_total',
-                format: 'currency',
-                subtitleId: 'accMpesaSub',
-                subtitle: (d) => `${Number(d.cards?.mpesa_count || 0)} M-Pesa payments`
-            },
-            {
-                id: 'accBank',
-                path: 'cards.bank_total',
-                format: 'currency',
-                subtitleId: 'accBankSub',
-                subtitle: (d) => `${Number(d.cards?.bank_count || 0)} bank payments`
-            },
-            {
-                id: 'accCash',
-                path: 'cards.cash_total',
-                format: 'currency',
-                subtitleId: 'accCashSub',
-                subtitle: (d) => `${Number(d.cards?.cash_count || 0)} cash payments`
-            },
-            {
-                id: 'accUnreconciled',
-                path: 'cards.unreconciled_count',
-                format: 'number',
-                subtitleId: 'accUnreconciledSub',
-                subtitle: (d) => {
-                    const count = Number(d.cards?.unreconciled_count || 0);
-                    return count > 0 ? `${count} require attention` : 'All reconciled';
-                },
-                value: (d) => Number(d.cards?.unreconciled_count || 0)
-            }
-        ],
+    renderDonut(key, rows) {
+      const total = rows.reduce((s, r) => s + Number(r.value || 0), 0);
+      $(key === 'age' ? 'bdAgeEmpty' : 'bdMethodEmpty').hidden = total > 0;
+      $(key === 'age' ? 'bdAgeLegend' : 'bdMethodLegend').innerHTML = rows.map((r) =>
+        `<li title="${esc(r.extra)}"><span class="dot" style="background:${r.colour}"></span><span>${esc(r.label)}</span><span class="num">${ksh(r.value)}</span><span class="pct">(${pct(r.value, total)})</span></li>`).join('');
+      this.chart(key === 'age' ? 'bdAgeChart' : 'bdMethodChart', {
+        type: 'doughnut',
+        data: { labels: rows.map((r) => r.label), datasets: [{ data: total > 0 ? rows.map((r) => r.value) : [1], backgroundColor: total > 0 ? rows.map((r) => r.colour) : ['#eef3f8'], borderWidth: 0 }] },
+        options: { responsive: true, maintainAspectRatio: false, cutout: '68%', plugins: { legend: { display: false }, tooltip: { enabled: total > 0, callbacks: { label: (c) => `${c.label}: ${ksh(c.raw)}` } } } },
+      });
+    },
 
-        chartDefinitions: [
-            {
-                id: 'accCollectionChart',
-                path: 'charts.collection_trend',
-                label: 'Collections',
-                type: 'line',
-                fill: true
-            },
-            {
-                id: 'accMethodChart',
-                path: 'charts.payment_methods',
-                label: 'Payments',
-                type: 'doughnut',
-                showLegend: true
-            },
-            {
-                id: 'accLevelChart',
-                path: 'charts.by_period',
-                label: 'Collected',
-                type: 'bar'
-            },
-            {
-                id: 'accFeeStatusChart',
-                path: 'charts.fee_status',
-                label: 'Fee position',
-                type: 'pie',
-                showLegend: true
-            },
-            {
-                id: 'accPaymentHistogram',
-                path: 'charts.payment_histogram',
-                label: 'Recent transactions',
-                type: 'bar'
-            }
-        ],
+    renderClasses() {
+      const rows = this.data.by_class || [];
+      const tb = rows.reduce((s, r) => s + Number(r.billed || 0), 0);
+      const tc = rows.reduce((s, r) => s + Number(r.collected || 0), 0);
+      $('bdClassBody').innerHTML = rows.length ? rows.map((r) => `<tr><td>${esc(r.class)}</td><td class="text-end num">${ksh(r.collected)}</td><td class="text-end num">${ksh(r.billed)}</td><td class="text-end num">${r.rate === null ? '–' : `${Math.round(r.rate)}%`}</td></tr>`).join('')
+        : '<tr><td colspan="4" class="text-center text-muted py-3">No fees billed for this term yet.</td></tr>';
+      $('bdClassFoot').innerHTML = rows.length ? `<tr><td>Total</td><td class="text-end num">${ksh(tc)}</td><td class="text-end num">${ksh(tb)}</td><td class="text-end num">${pct(tc, tb)}</td></tr>` : '';
+    },
 
-        tableDefinitions: [
-            {
-                bodyId: 'accTransactionsBody',
-                path: 'tables.recent_transactions',
-                emptyText: 'No recent payments.',
-                columns: [
-                    { key: 'reference' },
-                    { key: 'student_name' },
-                    { key: 'class_name' },
-                    { key: 'payment_method' },
-                    { key: 'amount', format: 'currency' },
-                    { key: 'payment_date', format: 'datetime' }
-                ]
-            },
-            {
-                bodyId: 'accUnreconciledBody',
-                path: 'tables.unreconciled',
-                emptyText: 'No unreconciled M-Pesa payments.',
-                columns: [
-                    { key: 'phone_number' },
-                    { key: 'amount', format: 'currency' },
-                    { key: 'transaction_date', format: 'datetime' },
-                    {
-                        key: 'status',
-                        render: (value, row, instance) => instance.badge(value || 'pending', {
-                            pending: 'warning',
-                            matched: 'success',
-                            failed: 'danger'
-                        })
-                    }
-                ]
-            },
-            {
-                bodyId: 'accDefaultersBody',
-                path: 'tables.defaulters',
-                emptyText: 'No fee defaulters.',
-                columns: [
-                    { key: 'student_name' },
-                    { key: 'class_name' },
-                    { key: 'amount_owed', format: 'currency' },
-                    { key: 'days_overdue', format: 'number' }
-                ]
-            }
-        ],
+    renderExceptions() {
+      const rows = this.data.mpesa_exceptions || [];
+      const label = { unmatched: 'Unlinked', conflict: 'Conflict', needs_review: 'Needs review', duplicate: 'Duplicate' };
+      $('bdExBody').innerHTML = rows.length ? rows.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.code || '–')}</td><td class="text-end num">${num(r.amount)}</td><td>${r.age_days} day${r.age_days === 1 ? '' : 's'}</td><td>${day(r.date)}</td>
+          <td><span class="bd-status">${esc(label[r.status] || r.status)}</span></td>
+          <td><a class="btn btn-sm bd-btn-teal py-0" href="${esc(this.base)}/home.php?route=unmatched_payments">Triage</a></td></tr>`).join('')
+        : '<tr><td colspan="7" class="text-center text-muted py-3">No M-Pesa exceptions. Every payment is linked.</td></tr>';
+    },
 
-        afterRender(data) {
-            const widgets = data.widgets || {};
-            const budget = widgets.budget || {};
-            const expenses = widgets.expenses || {};
-            const reconciliation = widgets.reconciliation || {};
+    renderOverdue() {
+      const rows = this.data.overdue || [];
+      $('bdOverdueBody').innerHTML = rows.length ? rows.map((r) => `<tr><td>${esc(r.name || 'Learner')}<div class="small text-muted">${esc(r.admission_no || '')}</div></td><td>${esc(r.class || '')}</td><td class="text-end num">${num(r.balance)}</td><td class="text-end num">${r.days_overdue}</td></tr>`).join('')
+        : '<tr><td colspan="4" class="text-center text-muted py-3">No learner is overdue this term.</td></tr>';
+    },
 
-            const budgetUtil = document.getElementById('accBudgetUtil');
-            if (budgetUtil) {
-                const rate = Number(budget.rate || 0);
-                const spent = Number(budget.spent || 0);
-                const allocated = Number(budget.allocated || 0);
-                const barClass = rate > 100 ? 'bg-danger' : rate > 80 ? 'bg-warning' : 'bg-success';
-                budgetUtil.innerHTML = `
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <span class="fw-bold fs-5">${this.formatValue(rate, 'percent')}</span>
-                        <span class="text-muted small">${this.formatValue(spent, 'currency')} of ${this.formatValue(allocated, 'currency')}</span>
-                    </div>
-                    <div class="progress" style="height:12px;">
-                        <div class="progress-bar ${barClass}" role="progressbar" style="width:${Math.min(rate, 100)}%"></div>
-                    </div>`;
-            }
+    async csv() {
+      const d = this.data || {};
+      const k = d.kpis || {};
+      const cell = (v) => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+      const lines = [['Bursar report', d.term?.name || ''], [], ['Billed', k.billed], ['Allocated', k.allocated], ['Cash received', k.cash_received], ['Outstanding', k.outstanding], ['Credit balance', k.credit], ['Unreconciled M-Pesa', k.mpesa_exceptions, k.mpesa_exceptions_amount], [],
+        ['Class', 'Collected', 'Billed', 'Rate %'], ...(d.by_class || []).map((r) => [r.class, r.collected, r.billed, r.rate ?? '']), [],
+        ['Age', 'Amount', 'Learners'], ...(d.ageing || []).map((a) => [a.label, a.amount, a.learners]), [],
+        ['Payment method', 'Amount', 'Receipts'], ...(d.methods || []).map((m) => [m.method, m.amount, m.count]), [],
+        ['Date', 'Collected'], ...((d.daily || {}).days || []).map((x) => [x.date, x.amount])];
+      try { await window.KingswayFileLifecycle.exportText('﻿' + lines.map((r) => r.map(cell).join(',')).join('\r\n'), 'bursar_report.csv', 'text/csv;charset=utf-8'); }
+      catch (e) { (window.showNotification || window.alert)(e.message || 'Export failed', 'danger'); }
+    },
+  };
 
-            const expensesEl = document.getElementById('accExpenses');
-            if (expensesEl) {
-                expensesEl.innerHTML = `
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <span class="fw-bold fs-5">${this.formatValue(expenses.amount, 'currency')}</span>
-                        <span class="text-muted small">${Number(expenses.count || 0)} expenses</span>
-                    </div>
-                    <span class="badge bg-${Number(expenses.pending || 0) > 0 ? 'warning text-dark' : 'success'}">${Number(expenses.pending || 0)} pending approval</span>`;
-            }
-
-            const reconciliationEl = document.getElementById('accReconciliation');
-            if (reconciliationEl) {
-                const rate = Number(reconciliation.rate || 0);
-                reconciliationEl.innerHTML = `
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <span class="fw-bold fs-5">${this.formatValue(rate, 'percent')}</span>
-                        <span class="text-muted small">reconciled</span>
-                    </div>
-                    <div class="small text-muted">${Number(reconciliation.unmatched || 0)} unmatched · ${this.formatValue(reconciliation.amount, 'currency')}</div>`;
-            }
-        }
-    });
-
-    window.SchoolAccountantDashboardController = controller;
-    window.schoolAccountantDashboardController = controller;
-    DashboardBaseController.boot(controller, 'SchoolAccountantDashboardController');
+  window.SchoolAccountantDashboardController = Dash;
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => Dash.init());
+  else Dash.init();
 })();

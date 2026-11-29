@@ -664,10 +664,8 @@ const lessonPlansController = (() => {
   }
 
   // Wire the "Create Lesson Plan" button in PHP header
-  document.addEventListener("DOMContentLoaded", () => {
-    const createBtn = document.querySelector(
-      '[data-bs-target="#addLessonPlanModal"]',
-    );
+  const wireCreateLessonPlan = () => {
+    const createBtn = document.getElementById("btnCreateLessonPlan");
     if (createBtn) {
       createBtn.removeAttribute("data-bs-toggle");
       createBtn.removeAttribute("data-bs-target");
@@ -678,7 +676,9 @@ const lessonPlansController = (() => {
         showFormModal();
       });
     }
-  });
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wireCreateLessonPlan);
+  else wireCreateLessonPlan();
 
   return {
     init,

@@ -35,24 +35,9 @@ class AttendanceStudentService
         return $controller->handleResponse($result);
     }
 
-    public function getStudentPercentage($id, $data, $segments, BaseController $controller) {
-        $studentId = $id;
-        try {
-            $termId = $data['termId'] ?? $data['term_id'] ?? $_GET['termId'] ?? $_GET['term_id'] ?? null;
-            $sql = "SELECT COUNT(*) as total_days, SUM(CASE WHEN sa.status = 'present' THEN 1 ELSE 0 END) as present_days FROM student_attendance sa JOIN student_academic_enrollments sae ON sa.student_academic_enrollment_id = sae.id WHERE sae.student_id = ?";
-            $params = [$studentId];
-            if ($termId) { $sql .= " AND sae.academic_year_terms_id = ?"; $params[] = $termId; }
-            $result = $controller->getDb()->query($sql, $params);
-            $row = $result->fetch(\PDO::FETCH_ASSOC);
-            $total = (int) ($row['total_days'] ?? 0);
-            $present = (int) ($row['present_days'] ?? 0);
-            $percentage = $total > 0 ? round(100 * $present / $total, 2) : 0;
-            return $controller->success(['student_id' => $studentId, 'total_days' => $total, 'present_days' => $present, 'percentage' => $percentage, 'term_id' => $termId], 'Attendance percentage calculated');
-        } catch (\Exception $e) {
-            \App\API\Services\Logger::legacyError('[AttendanceController] ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
-            return $controller->error('An internal error occurred.');
-        }
-    }
+    // Learner percentage is served by AttendanceManager::getStudentPercentage
+    // (shared AttendanceMetrics rule); the old copy here filtered on a column
+    // that does not exist.
 
     public function getChronicStudentAbsentees($id, $data, $segments, BaseController $controller) {
         $classId = $id;

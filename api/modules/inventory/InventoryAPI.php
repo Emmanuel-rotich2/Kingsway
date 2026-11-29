@@ -82,17 +82,52 @@ class InventoryAPI extends BaseAPI
 
     public function createItem($data, $userId)
     {
+        if ($refusal = $this->separateStoreRefusal(null, $data['category_id'] ?? null)) return $refusal;
         return $this->itemsManager->createItem($data, $userId);
     }
 
     public function updateItem($id, $data, $userId)
     {
+        if ($refusal = $this->separateStoreRefusal((int) $id, $data['category_id'] ?? null)) return $refusal;
         return $this->itemsManager->updateItem($id, $data, $userId);
     }
 
     public function deleteItem($id, $userId)
     {
+        if ($refusal = $this->separateStoreRefusal((int) $id, null)) return $refusal;
         return $this->itemsManager->deleteItem($id, $userId);
+    }
+
+    /**
+     * Food and uniforms have their own stores and never mix with general
+     * school inventory: food is the Cateress's (Food Store), uniforms are the
+     * Uniform Store's (with the School Administrator and the Director).
+     * General inventory may not create, move into, edit or delete their items.
+     */
+    private function separateStoreRefusal(?int $itemId, $categoryId): ?array
+    {
+        $stores = [];
+        $cat = $this->db->prepare('SELECT store FROM inventory_categories WHERE id = ?');
+        if ($categoryId !== null && $categoryId !== '') {
+            $cat->execute([(int) $categoryId]);
+            $stores[] = (string) $cat->fetchColumn();
+        }
+        if ($itemId) {
+            $item = $this->db->prepare('SELECT category_id FROM inventory_items WHERE id = ?');
+            $item->execute([$itemId]);
+            $current = $item->fetchColumn();
+            if ($current !== false) {
+                $cat->execute([(int) $current]);
+                $stores[] = (string) $cat->fetchColumn();
+            }
+        }
+        if (in_array('food', $stores, true)) {
+            return formatResponse(false, null, 'Food is managed in the Food Store by the Cateress, not in general inventory.', 409);
+        }
+        if (in_array('uniform', $stores, true)) {
+            return formatResponse(false, null, 'Uniforms are managed in the Uniform Store, not in general inventory.', 409);
+        }
+        return null;
     }
 
     public function getItemWithStock($id)
@@ -275,11 +310,13 @@ class InventoryAPI extends BaseAPI
 
     public function adjustStock($data, $userId)
     {
+        if ($refusal = $this->separateStoreRefusal((int) ($data['item_id'] ?? 0) ?: null, null)) return $refusal;
         return $this->movementsManager->adjustStock($data, $userId);
     }
 
     public function recordMovement($data, $userId)
     {
+        if ($refusal = $this->separateStoreRefusal((int) ($data['item_id'] ?? 0) ?: null, null)) return $refusal;
         return $this->movementsManager->recordMovement($data, $userId);
     }
 
