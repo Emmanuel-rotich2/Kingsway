@@ -232,6 +232,11 @@ class StudentAdmissionWorkflow extends WorkflowHandler {
 
             $application_id = $this->db->lastInsertId();
 
+            // The application belongs to a family: the family name quoted on
+            // the form (Doe001), else the household of the applying parent
+            // (an existing family applying through the parent portal).
+            $this->recordApplicationHousehold((int) $application_id, (int) $parentId, (string) ($data['family_name'] ?? $data['household_name'] ?? ''));
+
             // Persist any documents uploaded with the submission (public path).
             if (!empty($files)) {
                 $this->storeSubmittedDocuments(
@@ -369,23 +374,17 @@ class StudentAdmissionWorkflow extends WorkflowHandler {
         $name = trim((string) ($data['parent_name'] ?? ''));
         $address = trim((string) ($data['parent_address'] ?? ''));
 
-        // 1. Match an existing parent by identity.
-        if ($phone !== '' || $nationalId !== '' || $email !== '') {
+        // 1. Match an existing parent. A national ID or an email identifies a
+        // person; a phone identifies a FAMILY (a mother and father can share
+        // one), so a phone match is this parent only when the name is the same
+        // person too (ParentIdentityService). A phone match alone used to
+        // attach a mother's application to the father who holds the phone.
+        $nameParts = explode(' ', $name, 2);
+        $firstName = $nameParts[0] ?? '';
+        $lastName = $nameParts[1] ?? '';
+        if ($nationalId !== '' || $email !== '') {
             $criteria = [];
             $params = [];
-            if ($phone !== '') {
-                // Phone identity is format-insensitive: the stored "+254 797 ..."
-                // / "07976..." representation matches the canonical "2547..."
-                // form submitted by the public and parent-portal forms. Without
-                // this, a portal parent whose stored phone differs only in
-                // formatting would be detached into a fresh parent row and their
-                // application would never appear in their portal tracker.
-                $phoneKey = \App\API\Services\PhoneNumberNormalizer::matchKey($phone);
-                if ($phoneKey !== '') {
-                    $criteria[] = $this->phoneKeySql('pe.phone') . ' = ?';
-                    $params[] = $phoneKey;
-                }
-            }
             if ($nationalId !== '') {
                 $criteria[] = 'pe.national_id_no = ?';
                 $params[] = $nationalId;
@@ -397,24 +396,25 @@ class StudentAdmissionWorkflow extends WorkflowHandler {
             $stmt = $this->db->prepare(
                 "SELECT pe.parent_id AS parent_id, pe.person_id AS person_id
                  FROM " . ReadReplicaService::qualifiedRef("person_directory") . " pe
-                 WHERE pe.parent_id IS NOT NULL AND " . implode(' OR ', $criteria) . " LIMIT 1"
+                 WHERE pe.parent_id IS NOT NULL AND (" . implode(' OR ', $criteria) . ") LIMIT 1"
             );
             $stmt->execute($params);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if ($row) {
-                $this->parentPreExisting = true;
-                if ($phone !== '' || $nationalId !== '' || $email !== '') {
-                    $this->backfillPersonIdentity((int) $row['person_id'], [
-                        'phone' => $phone,
-                        'national_id_no' => $nationalId,
-                        'email' => $email,
-                    ]);
-                }
-                return (int) $row['parent_id'];
+                return $this->reuseParent((int) $row['parent_id'], (int) $row['person_id'], $phone, $nationalId, $email);
+            }
+        }
+        if ($phone !== '') {
+            $parentId = (new \App\API\Services\ParentIdentityService($this->db))->find([$phone], $firstName, $lastName);
+            if ($parentId !== null) {
+                $stmt = $this->db->prepare('SELECT person_id FROM parents WHERE id = ?');
+                $stmt->execute([$parentId]);
+                return $this->reuseParent($parentId, (int) $stmt->fetchColumn(), $phone, $nationalId, $email);
             }
         }
 
-        // 2. An existing person that is not yet a parent (staff who are parents).
+        // 2. An existing person that is not yet a parent (staff who are
+        // parents): by national ID or email, or by phone with the same name.
         if ($phone !== '' || $nationalId !== '' || $email !== '') {
             $criteria = [];
             $params = [];
@@ -434,19 +434,23 @@ class StudentAdmissionWorkflow extends WorkflowHandler {
                 $params[] = $email;
             }
             $stmt = $this->db->prepare(
-                "SELECT id FROM persons WHERE " . implode(' OR ', $criteria) . " LIMIT 1"
+                "SELECT id, national_id_no, email, TRIM(CONCAT_WS(' ', first_name, last_name)) AS full_name
+                   FROM persons WHERE " . implode(' OR ', $criteria) . " ORDER BY id"
             );
             $stmt->execute($params);
-            $personId = $stmt->fetchColumn();
-            if ($personId) {
-                if ($phone !== '' || $nationalId !== '' || $email !== '') {
-                    $this->backfillPersonIdentity((int) $personId, [
-                        'phone' => $phone,
-                        'national_id_no' => $nationalId,
-                        'email' => $email,
-                    ]);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $person) {
+                $strong = ($nationalId !== '' && (string) $person['national_id_no'] === $nationalId)
+                    || ($email !== '' && strcasecmp((string) $person['email'], $email) === 0);
+                if (!$strong && !\App\API\Services\ParentIdentityService::samePerson((string) $person['full_name'], $name)) {
+                    continue;
                 }
-                return $this->createParentForPerson((int) $personId, $address);
+                $personId = (int) $person['id'];
+                $this->backfillPersonIdentity($personId, [
+                    'phone' => $phone,
+                    'national_id_no' => $nationalId,
+                    'email' => $email,
+                ]);
+                return $this->createParentForPerson($personId, $address);
             }
         }
 
@@ -507,6 +511,38 @@ class StudentAdmissionWorkflow extends WorkflowHandler {
         $this->db->prepare(
             'UPDATE persons SET ' . implode(', ', $sets) . ' WHERE id = ?'
         )->execute($params);
+    }
+
+    /**
+     * Record which family an application belongs to. Never fails the
+     * submission (the column arrives with the 2026-12-08 repair migration).
+     */
+    private function recordApplicationHousehold(int $applicationId, int $parentId, string $familyName): void
+    {
+        try {
+            $households = new \App\API\Services\HouseholdService($this->db);
+            $householdId = $households->householdIdByName($familyName);
+            if ($householdId <= 0 && $parentId > 0) $householdId = $households->householdOf($parentId);
+            if ($householdId > 0) {
+                $this->db->prepare('UPDATE admission_applications SET household_id = ? WHERE id = ?')->execute([$householdId, $applicationId]);
+            }
+        } catch (\Throwable $e) {
+            \App\API\Includes\FileLogger::write('admissions', ['action' => 'application_household_not_recorded', 'application_id' => $applicationId, 'error' => $e->getMessage()], 'warning');
+        }
+    }
+
+    /** An existing parent applies again: fill in identity fields they did not have. */
+    private function reuseParent(int $parentId, int $personId, string $phone, string $nationalId, string $email): int
+    {
+        $this->parentPreExisting = true;
+        if ($personId > 0 && ($phone !== '' || $nationalId !== '' || $email !== '')) {
+            $this->backfillPersonIdentity($personId, [
+                'phone' => $phone,
+                'national_id_no' => $nationalId,
+                'email' => $email,
+            ]);
+        }
+        return $parentId;
     }
 
     private function createParentForPerson(int $personId, string $address = ''): int
@@ -2168,6 +2204,14 @@ return formatResponse(false, null, 'An internal error occurred.');
             // The passport photo becomes the learner's canonical photo as
             // soon as the provisional student exists.
             $this->syncAdmissionPassportPhoto($applicationId, $studentId);
+
+            // The stored procedure links the applying parent; the learner joins
+            // the application's family and every parent of it gets access.
+            (new \App\API\Services\HouseholdService($this->db))->placeAdmittedLearner(
+                $studentId,
+                (int) ($application['parent_id'] ?? 0) ?: null,
+                (int) ($application['household_id'] ?? 0) ?: null
+            );
 
             $this->db->commit();
 
