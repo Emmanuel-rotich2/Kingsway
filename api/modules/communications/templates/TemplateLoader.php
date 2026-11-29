@@ -1,5 +1,5 @@
 <?php
-namespace App\API\Modules\Communications\Templates;
+namespace App\API\Modules\communications\templates;
 
 use App\API\Services\CommunicationTemplateRenderer;
 

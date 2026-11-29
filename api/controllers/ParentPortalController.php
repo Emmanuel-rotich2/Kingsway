@@ -429,6 +429,52 @@ class ParentPortalController extends BaseController
         }
     }
 
+    /**
+     * POST /api/parent-portal/portal-setup-request {phone} — public.
+     * First time here or forgot the password: an SMS code goes to the phone
+     * if it is on record for a family. The answer is the same either way.
+     */
+    public function postPortalSetupRequest($id = null, $data = [], $segments = [])
+    {
+        try {
+            $delivery = $this->contract('App\API\Services\OTPDeliveryService');
+            $this->household()->requestPortalSetup(
+                (string) ($data['phone'] ?? ''),
+                static fn (string $phone, string $code): bool => (bool) $delivery->sendSMSOTP($phone, $code, 'portal_setup')
+            );
+            return $this->success(['sent' => true], 'If this number is on record for a family, a code has been sent to it by SMS.');
+        } catch (\RuntimeException $e) {
+            $c = (int) $e->getCode();
+            if ($c === 429) return $this->respond(null, $e->getMessage(), 429, false);
+            if ($c === 503) return $this->respond(null, $e->getMessage(), 503, false);
+            return $this->badRequest($e->getMessage());
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[ParentPortalController] portal setup request: ' . $e->getMessage());
+            return $this->serverError('The code could not be sent just now.');
+        }
+    }
+
+    /** POST /api/parent-portal/portal-setup-complete {phone, code, password} — public. */
+    public function postPortalSetupComplete($id = null, $data = [], $segments = [])
+    {
+        try {
+            $result = $this->household()->completePortalSetup(
+                (string) ($data['phone'] ?? ''),
+                (string) ($data['code'] ?? ''),
+                (string) ($data['password'] ?? '')
+            );
+            return $this->success($result, 'Your password is set. Sign in with your phone number and the new password.');
+        } catch (\RuntimeException $e) {
+            $c = (int) $e->getCode();
+            if ($c === 403) return $this->forbidden($e->getMessage());
+            if ($c === 409) return $this->respond(null, $e->getMessage(), 409, false);
+            return $this->badRequest($e->getMessage());
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[ParentPortalController] portal setup complete: ' . $e->getMessage());
+            return $this->serverError('The password could not be set just now.');
+        }
+    }
+
     /** GET /api/parent-portal/who-am-i — "Who is signing in?" */
     public function getWhoAmI($id = null, $data = [], $segments = [])
     {

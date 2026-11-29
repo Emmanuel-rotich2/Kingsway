@@ -286,3 +286,37 @@ def _ensure(directory: Path, started_by: str) -> subprocess.Popen | None:
     pid_path.write_text(str(process.pid), encoding="utf-8")
     fp_path.write_text(current, encoding="utf-8")
     return process
+
+
+def install_keepalive(app, every_seconds: float | None = None) -> None:
+    """Re-check the ticker on incoming requests, at most once per interval.
+
+    start_ticker() runs when the app is loaded; a ticker that dies later
+    (shared-hosting process limits, a server restart) used to stay dead until
+    the next load, and every read copy froze on its last refresh. The check is
+    start_ticker() itself: idempotent and locked, it leaves a healthy,
+    up-to-date ticker alone, replaces a stalled one and starts a dead one.
+    Never fails a request.
+    """
+    import threading
+    import time
+
+    interval = float(every_seconds if every_seconds is not None else os.environ.get("TICKER_WATCH_SECONDS", "60"))
+    lock = threading.Lock()
+    checked_at = [time.monotonic()]
+
+    @app.before_request
+    def _keep_ticker_alive():
+        now = time.monotonic()
+        if now - checked_at[0] < interval:
+            return None
+        if not lock.acquire(blocking=False):
+            return None
+        try:
+            checked_at[0] = now
+            start_ticker("request")
+        except Exception:  # noqa: BLE001 - never fail a request over the ticker
+            pass
+        finally:
+            lock.release()
+        return None

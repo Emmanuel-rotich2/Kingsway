@@ -38,7 +38,7 @@ final class ReadProjectionHealthService
         $existing = array_fill_keys($targets->fetchAll(PDO::FETCH_COLUMN), true);
 
         $metaStmt = $pdo->prepare(
-            "SELECT projection, status, refreshed_at,
+            "SELECT projection, status, refreshed_at, max_age_seconds,
                     TIMESTAMPDIFF(SECOND, refreshed_at, NOW()) AS age_seconds
              FROM `{$readsSchema}`.`reads_meta`"
         );
@@ -67,13 +67,19 @@ final class ReadProjectionHealthService
                 $report['never_synced'][] = $projection;
                 continue;
             }
-            // Python schedules.yaml is the sole authority on refresh cadence.
-            // PHP health check reports age but does not enforce max_age.
-            $age = (int) ($row['age_seconds'] ?? -1);
+            // Same budget ReadReplicaService applies before serving a copy:
+            // its own max_age_seconds, never less than STALE_MIN_SECONDS. Every
+            // live copy used to be reported stale, so the sweep warned about all
+            // of them every hour and a copy that had really stopped refreshing
+            // (e.g. its source view broke) could not be told apart.
+            $age = $row['age_seconds'] === null ? -1 : (int) $row['age_seconds'];
+            $limit = max(ReadReplicaService::STALE_MIN_SECONDS, (int) ($row['max_age_seconds'] ?? 0));
             if ($age < 0) {
-                $report['stale'][] = $projection . " (age unknown)";
+                $report['stale'][] = $projection . ' (age unknown)';
+            } elseif ($age > $limit) {
+                $report['stale'][] = $projection . " (age {$age}s > {$limit}s)";
             } else {
-                $report['stale'][] = $projection . " (age {$age}s; freshness enforced by Python)";
+                $report['fresh']++;
             }
         }
 
@@ -85,6 +91,8 @@ final class ReadProjectionHealthService
             'checked' => $report['checked'],
             'fresh' => $report['fresh'],
             'stale_count' => count($report['stale']),
+            'stale' => array_slice($report['stale'], 0, 20),
+            'missing_target' => array_slice($report['missing_target'], 0, 20),
             'missing_target_count' => count($report['missing_target']),
             'never_synced_count' => count($report['never_synced']),
             'request_id' => (string) ($_SERVER['HTTP_X_REQUEST_ID'] ?? $_SERVER['HTTP_X_KINGSWAY_REQUEST_ID'] ?? ''),

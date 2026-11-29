@@ -178,7 +178,7 @@ class CommunicationsManager extends FileLifecycleBase
             \App\API\Services\whatsapp\WhatsAppGateway::assertEnabled();
         }
         // Use TemplateLoader for template selection and rendering
-        $templateLoader = new \App\API\Modules\Communications\Templates\TemplateLoader();
+        $templateLoader = new \App\API\Modules\communications\templates\TemplateLoader();
         $template = $templateLoader->getTemplate($type, $category);
         if (!$template) {
             return [

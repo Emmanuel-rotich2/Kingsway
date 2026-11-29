@@ -35,6 +35,14 @@ const AllParentsController = {
 
     const exportBtn = document.getElementById("exportParents");
     if (exportBtn) exportBtn.addEventListener("click", () => this.exportCSV());
+    const printBtn = document.getElementById("printParents");
+    if (printBtn) printBtn.addEventListener("click", () => {
+      if (window.AuthContext?.canPrint && !window.AuthContext.canPrint("students")) {
+        this.showNotification("You do not have permission to print parent data.", "error");
+        return;
+      }
+      window.print();
+    });
 
     const addBtn = document.getElementById("addParent");
     if (addBtn)
@@ -114,7 +122,7 @@ const AllParentsController = {
     // The card is labelled "With Active Students" — it must count parents who
     // actually have linked learners, not parents with contact details.
     el("activeParents", parents.filter((p) => Number(p.children_count || 0) > 0).length);
-    el("ptaMembers", parents.filter((p) => p.pta_member || p.is_pta).length);
+    el("owingParents", parents.filter((p) => p.fee_status === "owing").length);
   },
 
   applyFilters() {
@@ -169,12 +177,12 @@ const AllParentsController = {
         return `
             <tr>
                 <td>${i + 1}</td>
-                <td><strong>${this.esc(p.name)}</strong></td>
-                <td>${this.esc(p.phone || "--")}</td>
+                <td><strong>${this.esc(p.name || "(no name)")}</strong></td>
+                <td>${this.esc(this.localPhone(p.phone) || "--")}</td>
                 <td>${this.esc(p.email || "--")}</td>
                 <td><small>${childrenCell}</small></td>
-                <td>${p.pta_member || p.is_pta ? '<span class="badge bg-success">PTA</span>' : '<span class="badge bg-secondary">No</span>'}</td>
-                <td>
+                <td>${this.feeBadge(p)}</td>
+                <td class="d-print-none">
                     <div class="btn-group btn-group-sm">
                         <button class="btn btn-outline-primary" data-kw-onclick="AllParentsController.viewParent(${i})" title="View"><i class="fas fa-eye"></i></button>
                         <button class="btn btn-outline-info" data-kw-onclick="AllParentsController.contactParent(${i})" title="Contact"><i class="fas fa-envelope"></i></button>
@@ -285,19 +293,43 @@ const AllParentsController = {
         .join("");
   },
 
+  /** 2547XXXXXXXX -> 07XXXXXXXX, as staff and parents write numbers. */
+  localPhone(phone) {
+    const d = String(phone || "").replace(/\D/g, "");
+    return d.startsWith("254") && d.length === 12 ? "0" + d.slice(3) : String(phone || "");
+  },
+
+  feeBadge(p) {
+    if (p.fee_status === "owing") {
+      const bal = Number(p.total_fee_balance || 0);
+      return `<span class="badge bg-danger">Owes KES ${bal.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>`;
+    }
+    if (p.fee_status === "clear") {
+      return Number(p.children_count || 0) > 0
+        ? '<span class="badge bg-success">Cleared</span>'
+        : '<span class="badge bg-light text-muted border">No learner</span>';
+    }
+    return '<span class="badge bg-secondary">Unavailable</span>';
+  },
+
   exportCSV() {
     if (this.state.parents.length === 0) {
       this.showNotification("No data to export", "warning");
       return;
     }
-    const headers = ["#", "Name", "Phone", "Email", "Children", "PTA Member"];
+    if (window.AuthContext?.canExport && !window.AuthContext.canExport("students")) {
+      this.showNotification("You do not have permission to export parent data.", "error");
+      return;
+    }
+    const headers = ["#", "Name", "Phone", "Email", "Children", "Fee status", "Fee balance (KES)"];
     const rows = this.state.parents.map((p, i) => [
       i + 1,
       p.name,
-      p.phone || "",
+      this.localPhone(p.phone),
       p.email || "",
-      (p.children || []).map((c) => c.name).join("; "),
-      p.pta_member || p.is_pta ? "Yes" : "No",
+      (p.children || []).length ? (p.children || []).map((c) => c.name).join("; ") : Number(p.children_count || 0),
+      { owing: "Has balance", clear: "Cleared", unknown: "Unavailable" }[p.fee_status] || "",
+      p.total_fee_balance ?? "",
     ]);
     const csv = [headers, ...rows]
       .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","))

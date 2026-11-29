@@ -70,13 +70,31 @@ class StudentTransportPaymentManager
     public function recordPayment($studentId, $amount, $month, $year, $paymentDate, $paymentMethod, $transactionId, $financialAccountId = null, $userId = 0)
     {
         if ((int)$financialAccountId <= 0) throw new \RuntimeException('A transport receiving financial account is required.');
-        $stmt = $this->db->prepare("CALL sp_record_transport_payment(?, ?, ?, ?, ?, ?, ?)");
-        $stmt->execute([$studentId, $amount, $month, $year, $paymentDate, $paymentMethod, $transactionId]);
-        $lookup = $this->db->prepare('SELECT id FROM transport_bill_payments WHERE transaction_id=? ORDER BY id DESC LIMIT 1');
-        $lookup->execute([$transactionId]);
-        $paymentId = (int)$lookup->fetchColumn();
+        // The payment belongs to the learner's bill for that month (bills model,
+        // as recordPaybillPayment). sp_record_transport_payment wrote to a
+        // transport_payments table that no longer exists, and production's copy
+        // of the procedure took different parameters, so it is not used.
+        $month = (int)($month ?: date('n'));
+        $year = (int)($year ?: date('Y'));
+        if ($month < 1 || $month > 12 || $year < 2000) throw new \InvalidArgumentException('A valid billing month and year are required.');
+        $billStmt = $this->db->prepare(
+            "SELECT id FROM transport_monthly_bills
+             WHERE student_id = ? AND billing_month = ?
+             ORDER BY id DESC LIMIT 1"
+        );
+        $billStmt->execute([$studentId, sprintf('%04d-%02d-01', $year, $month)]);
+        $billId = (int)$billStmt->fetchColumn();
+        if ($billId < 1) throw new \RuntimeException('No transport bill exists for this learner for the selected month.');
+        $paidOn = $paymentDate ? date('Y-m-d', strtotime((string)$paymentDate)) : date('Y-m-d');
+        $insert = $this->db->prepare(
+            "INSERT INTO transport_bill_payments (bill_id, amount, payment_method, transaction_id, received_by, payment_date)
+             VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        $insert->execute([$billId, $amount, $paymentMethod ?: 'cash', $transactionId, (int)$userId > 0 ? (int)$userId : null, $paidOn]);
+        $paymentId = (int)$this->db->lastInsertId();
+        $this->recomputeBillStatus($billId);
         if ($paymentId) (new FinancialPostingCoordinator($this->db))->postIncoming('transport_bill_payment', $paymentId, (int)$financialAccountId, 'transport', (string)$amount, (int)$userId, (string)$transactionId);
-        return $stmt->rowCount() > 0;
+        return $paymentId > 0;
     }
 
     // Update payment status (e.g., mark as reversed) — reversal removes the payment row

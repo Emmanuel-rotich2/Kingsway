@@ -171,6 +171,45 @@ class ParentPortalManager extends BaseAPI
             );
             $stmt->execute($params);
             $matches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+            // Households sign in as one account: any phone of any parent of
+            // the household opens the household's portal account; the code
+            // goes by SMS to the phone that was typed.
+            $householdPhone = null;
+            if ($phoneVariants !== [] && !str_contains($identifier, '@')) {
+                try {
+                    $household = (new \App\API\Services\HouseholdService($this->db))->portalAccountForPhone($identifier);
+                } catch (\Throwable $householdError) {
+                    $household = null; // households not installed: sign in as before
+                }
+                $err = (string) ($household['error'] ?? '');
+                if ($err === 'ambiguous') {
+                    return $this->errorResponse('This number is on record for more than one family. Contact the school office to correct your family details.', 409);
+                }
+                if ($err === 'not_enabled') {
+                    return $this->errorResponse('Parent portal access is turned off for your family. Contact the school office.', 403);
+                }
+                if ($err === 'needs_setup') {
+                    return $this->errorResponse('Your family has not set a portal password yet. Choose "First time here or forgot your password?" to get a code by SMS.', 409);
+                }
+                if (!empty($household['user_id'])) {
+                    $byId = $this->db->prepare(
+                        "SELECT u.id AS user_id, u.username, p.id AS person_id, pr.id AS parent_id,
+                                p.first_name, p.last_name, p.email, p.phone,
+                                u.password_hash, u.status AS user_status,
+                                u.data_scope AS user_data_scope, p.data_scope AS person_data_scope
+                           FROM users u
+                           JOIN " . ReadReplicaService::masterRef("persons") . " p ON p.id = u.person_id
+                           JOIN " . ReadReplicaService::masterRef("parents") . " pr ON pr.person_id = p.id
+                          WHERE u.id = :uid AND u.status = 'active'
+                          LIMIT 1"
+                    );
+                    $byId->execute([':uid' => (int) $household['user_id']]);
+                    $matches = $byId->fetchAll(PDO::FETCH_ASSOC);
+                    $householdPhone = (string) $household['phone'];
+                }
+            }
+
             if (count($matches) > 1) {
                 return $this->errorResponse('This login identifier matches more than one parent account. Contact the school office to resolve your account details.', 409);
             }
@@ -239,6 +278,12 @@ class ParentPortalManager extends BaseAPI
             $phone = trim((string) ($parent['phone'] ?? ''));
             $method = $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) ? 'email' : 'sms';
             $destination = $method === 'email' ? $email : $phone;
+            if ($householdPhone !== null) {
+                // the code goes to the phone that was typed
+                $method = 'sms';
+                $destination = $householdPhone;
+                $phone = $householdPhone;
+            }
             if ($method === 'sms' && \App\API\Services\PhoneNumberNormalizer::normalize($phone) === null) {
                 return $this->errorResponse('No usable email address or phone number is recorded for this account. Contact the school office to update your details.', 422);
             }
@@ -252,6 +297,14 @@ class ParentPortalManager extends BaseAPI
                 date('Y-m-d H:i:s')
             );
             if (!$otp) return $this->errorResponse('The verification code could not be delivered. Please try again later.', 503);
+            // Remember what was typed so the session knows which parent of
+            // the household is signing in.
+            try {
+                $this->db->prepare('UPDATE user_2fa_otp_sessions SET login_identifier = ? WHERE id = ?')
+                    ->execute([mb_substr($householdPhone ?? $identifier, 0, 150), (int) $otp['id']]);
+            } catch (\Throwable $columnMissing) {
+                // column not installed yet
+            }
             return $this->successResponse([
                 'requires_otp' => true,
                 'otp_session_id' => $otp['id'],
@@ -297,7 +350,7 @@ class ParentPortalManager extends BaseAPI
 
         try {
             $stmt = $this->db->prepare(
-                "SELECT id, user_id, otp_code, attempts
+                "SELECT *
                  FROM user_2fa_otp_sessions
                  WHERE id = :id AND otp_expires_at > NOW() AND verified = 0
                  LIMIT 1"
@@ -341,11 +394,22 @@ class ParentPortalManager extends BaseAPI
                 return $this->errorResponse('Parent account is not authorized', 403);
             }
 
+            $loginIdentifier = (string) ($session['login_identifier'] ?? '');
             $session = $this->createSession(
                 (int)$parent['user_id'],
                 (int)$parent['person_id'],
                 (int)$parent['parent_id']
             );
+
+            // Household account: who signed in (or that they still choose).
+            try {
+                $households = new \App\API\Services\HouseholdService($this->db);
+                if ($households->isHouseholdAccount((int) $parent['user_id'])) {
+                    $households->recordSignIn((int) $this->sessionId, (int) $parent['user_id'], (int) $parent['parent_id'], $loginIdentifier);
+                }
+            } catch (\Throwable $householdError) {
+                // households not installed
+            }
 
             return $this->successResponse([
                 'token'      => $session['token'],

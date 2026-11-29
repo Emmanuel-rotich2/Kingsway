@@ -52,8 +52,8 @@
         <div class="col-md-4">
             <div class="card bg-info text-white">
                 <div class="card-body text-center">
-                    <h2 id="ptaMembers">--</h2>
-                    <p class="mb-0">PTA Members</p>
+                    <h2 id="owingParents">--</h2>
+                    <p class="mb-0">With a Fee Balance</p>
                 </div>
             </div>
         </div>
@@ -80,9 +80,12 @@
                         <option value="unknown">Fee Data Unavailable</option>
                     </select>
                 </div>
-                <div class="col-md-2">
-                    <button class="btn btn-outline-secondary w-100" id="exportParents">
-                        <i class="bi bi-download"></i> Export
+                <div class="col-md-2 d-flex gap-2">
+                    <button class="btn btn-outline-secondary w-100" type="button" id="exportParents">
+                        <i class="bi bi-download"></i> CSV
+                    </button>
+                    <button class="btn btn-outline-secondary w-100" type="button" id="printParents">
+                        <i class="bi bi-printer"></i> Print
                     </button>
                 </div>
             </div>
@@ -92,13 +95,13 @@
                 <table class="table table-hover" id="parentsTable">
                     <thead>
                         <tr>
+                            <th scope="col">#</th>
                             <th scope="col">Name</th>
                             <th scope="col">Phone</th>
                             <th scope="col">Email</th>
                             <th scope="col">Children</th>
                             <th scope="col">Fee Status</th>
-                            <th scope="col">Last Contact</th>
-                            <th scope="col">Actions</th>
+                            <th scope="col" class="d-print-none">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
