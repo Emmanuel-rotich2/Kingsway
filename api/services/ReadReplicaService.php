@@ -1154,6 +1154,7 @@ final class ReadReplicaService
 
         $exists = false;
         $published = false;
+        $stale = false;
         try {
             $pdo = \App\Database\Database::getInstance()->getConnection();
             $stmt = $pdo->prepare(
@@ -1164,10 +1165,28 @@ final class ReadReplicaService
             $exists = (int) $stmt->fetchColumn() > 0;
             if ($exists) {
                 $metaTable = '`' . str_replace('`', '', $replicaSchema) . '`.`reads_meta`';
-                $meta = $pdo->prepare("SELECT status FROM {$metaTable} WHERE projection = ? LIMIT 1");
+                // Age on the database clock: refreshed_at is written with the
+                // database's NOW(), so comparing in SQL avoids any PHP/DB time
+                // zone difference.
+                $meta = $pdo->prepare(
+                    "SELECT status, max_age_seconds, TIMESTAMPDIFF(SECOND, refreshed_at, NOW()) AS age_seconds
+                     FROM {$metaTable} WHERE projection = ? LIMIT 1"
+                );
                 $meta->execute([$projection]);
                 $row = $meta->fetch(PDO::FETCH_ASSOC) ?: [];
                 $published = ($row['status'] ?? '') === 'live';
+                // A copy the ticker has not refreshed for longer than it is
+                // allowed to be old is not served: the page reads the live
+                // source view instead and the ticker is woken up. Without
+                // this a stopped ticker froze every page on its last refresh.
+                if ($published) {
+                    $age = $row['age_seconds'] ?? null;
+                    $limit = max(self::STALE_MIN_SECONDS, (int) ($row['max_age_seconds'] ?? 0));
+                    if ($age === null || (int) $age > $limit) {
+                        $published = false;
+                        $stale = true;
+                    }
+                }
             }
         } catch (\Throwable $e) {
             $exists = false;
@@ -1180,12 +1199,18 @@ final class ReadReplicaService
         } else {
             // sourceFor() is already "schema.object"; quote each part, not the pair.
             self::$refCache[$projection] = "`{$masterSchema}`.`" . self::PROJECTIONS[$projection] . "`";
-            self::$refState[$projection] = 'source_view_fallback';
+            self::$refState[$projection] = $stale ? 'stale_source_fallback' : 'source_view_fallback';
+            if ($stale) {
+                ReadsWatchdog::noteStale($projection);
+            }
         }
 
         return self::$refCache[$projection];
     }
 
+
+    /** A read copy older than this (or its own max_age_seconds, if longer) is not served. */
+    public const STALE_MIN_SECONDS = 300;
 
     /** @var array<string,string> Per-request memo of resolved replica references. */
     private static $refCache = [];

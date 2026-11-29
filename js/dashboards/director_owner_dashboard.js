@@ -4,6 +4,14 @@
  * Max 10 API calls, aggregated server-side where possible
  */
 
+// A canvas holds one chart; refreshes re-render into the same canvases, so the
+// previous chart is destroyed first ("Canvas is already in use").
+function directorFreshChart(canvas, config) {
+  const prior = window.Chart && typeof window.Chart.getChart === "function" ? window.Chart.getChart(canvas) : null;
+  if (prior) prior.destroy();
+  return new Chart(canvas, config);
+}
+
 window.directorDashboardController = {
   formatCurrency: function (value) {
     if (typeof value !== "number") {
@@ -698,7 +706,7 @@ window.directorDashboardController = {
     // Show last 14 days for better visibility
     const recentData = data.slice(-14);
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "bar",
       data: {
         labels: recentData.map((d) => {
@@ -913,7 +921,7 @@ window.directorDashboardController = {
     // Clear any previous message
     this.clearCanvasMessage(canvasId);
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "line",
       data: {
         labels: data.map((d) => d.month || d.date || d.class_name),
@@ -948,7 +956,7 @@ window.directorDashboardController = {
 
     this.clearCanvasMessage(canvasId);
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "bar",
       data: {
         labels: data.map((d) => d.class_name || d.source),
@@ -1012,7 +1020,7 @@ window.directorDashboardController = {
         ...staffData.map(() => "rgba(255, 159, 64, 1)"),
       ];
 
-      new Chart(canvas, {
+      directorFreshChart(canvas, {
         type: "bar",
         data: {
           labels: allLabels,
@@ -1066,7 +1074,7 @@ window.directorDashboardController = {
       });
     } else if (hasStudents) {
       // Only students
-      new Chart(canvas, {
+      directorFreshChart(canvas, {
         type: "bar",
         data: {
           labels: studentData.map((d) => d.age_range),
@@ -1102,7 +1110,7 @@ window.directorDashboardController = {
       });
     } else if (hasStaff) {
       // Only staff
-      new Chart(canvas, {
+      directorFreshChart(canvas, {
         type: "bar",
         data: {
           labels: staffData.map((d) => d.age_range),
@@ -1149,7 +1157,7 @@ window.directorDashboardController = {
       parseFloat(d.amount ?? d.total ?? d.value ?? 0)
     );
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "pie",
       data: {
         labels: labels,
@@ -1176,7 +1184,7 @@ window.directorDashboardController = {
       parseFloat(d.amount ?? d.total ?? d.value ?? 0)
     );
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "doughnut",
       data: {
         labels: labels,
@@ -1198,7 +1206,7 @@ window.directorDashboardController = {
     const canvas = document.getElementById(canvasId);
     if (!canvas || !data.length) return;
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "bar",
       data: {
         labels: data.map((d) => d.month),
@@ -1228,7 +1236,7 @@ window.directorDashboardController = {
     const canvas = document.getElementById(canvasId);
     if (!canvas || !data.length) return;
 
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "bubble",
       data: {
         datasets: [
@@ -1266,7 +1274,7 @@ window.directorDashboardController = {
     this.clearCanvasMessage(canvasId);
 
     const sorted = [...data].sort((a, b) => b.avg_score - a.avg_score);
-    new Chart(canvas, {
+    directorFreshChart(canvas, {
       type: "bar",
       data: {
         labels: sorted.map((d) => d.class_name),

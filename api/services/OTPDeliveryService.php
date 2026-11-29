@@ -183,6 +183,7 @@ class OTPDeliveryService
         return match($context) {
             'setup' => "Kingsway Preparatory School: Your 2FA setup code is {$code}. It expires in 10 minutes.",
             'disable' => "Kingsway Preparatory School: Your code to disable 2FA is {$code}.",
+            'portal_setup' => "Kingsway Preparatory School: Your code to set your family's parent portal password is {$code}. It expires in 10 minutes. Do not share it.",
             default => "Kingsway Preparatory School: Your login code is {$code}. It expires in 10 minutes.",
         };
     }

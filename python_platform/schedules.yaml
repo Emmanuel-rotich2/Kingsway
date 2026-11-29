@@ -877,18 +877,24 @@ jobs:
   endpoint: /api/dashboard/insight-brief-queue
   payload:
     cadence: daily
-  interval: 60
+  # A brief is one job per BRIEF_TTL (1 h) window; every 60 s re-queued the
+  # same job for every analytics user (~2 queue writes and log lines a second).
+  interval: 900
 - name: insight_brief_weekly
   kind: http
   endpoint: /api/dashboard/insight-brief-queue
   payload:
     cadence: weekly
-  interval: 60
+  # A brief is one job per BRIEF_TTL (1 h) window; every 60 s re-queued the
+  # same job for every analytics user (~2 queue writes and log lines a second).
+  interval: 900
 - name: agent_digest
   kind: http
   endpoint: /api/dashboard/agent-digest-worker
   payload: {}
-  interval: 60
+  # One digest per person per day (idempotent key); every 60 s re-queued the
+  # same job for every analytics user.
+  interval: 1800
 # Proactive coworker refresh for communications/website staff. The digest
 # now carries the permission-scoped "Today" scan, current education news and
 # public-content suggestions (all deterministic, no provider call). Targeting

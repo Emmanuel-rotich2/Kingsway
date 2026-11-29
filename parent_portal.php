@@ -97,14 +97,46 @@ require_once __DIR__ . '/public/layout/public_data.php';
               <button class="btn btn-outline-secondary" type="button" id="togglePwd" aria-label="Show password"><i class="bi bi-eye"></i></button>
             </div>
           </div>
-          <div class="text-end mb-3">
-            <a class="small" href="<?= htmlspecialchars($appBase) ?>/forgot_password.php">Forgot password?</a>
+          <div class="d-flex justify-content-between flex-wrap gap-2 mb-3">
+            <button type="button" class="btn btn-link btn-sm p-0" id="btnPortalSetup">First time here or forgot your password?</button>
+            <a class="small" href="<?= htmlspecialchars($appBase) ?>/forgot_password.php">Reset by email</a>
           </div>
           <div id="loginError" class="alert alert-danger d-none"></div>
           <button class="btn btn-primary w-100 py-2 fw-semibold" type="button" id="btnEmailLogin">
             <span class="spinner-border spinner-border-sm me-2 d-none" id="loginSpinner"></span>
             Sign In
           </button>
+        </div>
+
+        <!-- First time / forgot password: set the family password with an SMS code -->
+        <div id="tab-setup" style="display:none">
+          <h2 class="h6 fw-semibold">Set your family's password</h2>
+          <p class="text-muted small">Enter a phone number the school has for you or your partner. We send a code to that phone; then choose the password your family will use to sign in.</p>
+          <div id="setup-step-1">
+            <div class="mb-3">
+              <label class="form-label fw-semibold" for="setupPhone">Phone number</label>
+              <input type="tel" id="setupPhone" class="form-control" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX">
+            </div>
+            <div id="setupRequestMsg" class="alert d-none" role="status"></div>
+            <button class="btn btn-primary w-100 py-2 fw-semibold" type="button" id="btnSetupSend">Send code by SMS</button>
+          </div>
+          <div id="setup-step-2" style="display:none">
+            <div class="mb-3">
+              <label class="form-label fw-semibold" for="setupCode">Code from the SMS</label>
+              <input type="text" id="setupCode" class="form-control text-center fw-bold fs-4" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="------">
+            </div>
+            <div class="mb-3">
+              <label class="form-label fw-semibold" for="setupPassword">New password</label>
+              <input type="password" id="setupPassword" class="form-control" autocomplete="new-password" minlength="8" placeholder="At least 8 characters">
+            </div>
+            <div class="mb-3">
+              <label class="form-label fw-semibold" for="setupPassword2">Type it again</label>
+              <input type="password" id="setupPassword2" class="form-control" autocomplete="new-password" minlength="8">
+            </div>
+            <div id="setupCompleteMsg" class="alert d-none" role="status"></div>
+            <button class="btn btn-success w-100 py-2 fw-semibold" type="button" id="btnSetupSave">Save password</button>
+          </div>
+          <button class="btn btn-link w-100 mt-2 text-muted" type="button" id="btnSetupBack">Back to sign in</button>
         </div>
 
         <!-- Verification code form -->

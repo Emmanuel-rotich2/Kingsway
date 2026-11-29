@@ -19,7 +19,7 @@ use RuntimeException;
  *   - 'email':             recipients are ['email' => 'Name'] or a list of emails;
  *                          uses subject/body.
  *
- * Everything is delegated to App\API\Modules\Communications\CommunicationsManager
+ * Everything is delegated to App\API\Modules\communications\CommunicationsManager
  * (the shared outbound pipeline), so this facade only reshapes the fluent API.
  * If the module is unavailable it logs via FileLogger and returns a "failed"
  * result rather than throwing, keeping controllers robust.
@@ -29,7 +29,7 @@ use RuntimeException;
  */
 class Mailer
 {
-    private const MANAGER_CLASS = 'App\API\Modules\Communications\CommunicationsManager';
+    private const MANAGER_CLASS = 'App\API\Modules\communications\CommunicationsManager';
 
     private static $managerClass = null;
 
