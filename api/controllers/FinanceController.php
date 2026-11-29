@@ -3031,6 +3031,20 @@ return $this->error('An internal error occurred.');
         return $this->budgets(fn ($b) => $b->decideFunds((int) $id, ($data['decision'] ?? '') === 'approve', $data['reason'] ?? null, (int) $this->getUserId(), (array) $this->getUserRoleIds()));
     }
 
+    /** GET /api/finance/bursar-dashboard?academic_year_id&term_id — the Accountant's term view of fees, cash, M-Pesa exceptions and arrears. */
+    public function getBursarDashboard($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) return $this->unauthorized('Authentication required');
+        if (!\App\API\Services\FinanceDashboardService::canView((array) $this->getUserRoleIds())) return $this->forbidden('The bursar dashboard is for the Accountant, the Director, the School Administrator and the Headteacher.');
+        try {
+            return $this->success((new \App\API\Services\FinanceDashboardService($this->db->getConnection()))
+                ->bursar((int) ($_GET['academic_year_id'] ?? 0) ?: null, (int) ($_GET['term_id'] ?? 0) ?: null));
+        } catch (\Throwable $e) {
+            \App\API\Includes\FileLogger::write('finance', ['type' => 'bursar_dashboard_error', 'reason' => mb_substr($e->getMessage(), 0, 200)], 'error');
+            return $this->serverError('The dashboard could not be loaded.');
+        }
+    }
+
     /** GET /api/finance/financial-dashboard?academic_year_id — income vs spending, cash flow, receivables, payables, budget, decisions waiting. */
     public function getFinancialDashboard($id = null, $data = [], $segments = [])
     {

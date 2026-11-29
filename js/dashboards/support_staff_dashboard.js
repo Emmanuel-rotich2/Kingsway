@@ -119,7 +119,8 @@
             const payrollValue = unwrap(payrollResponse) || {};
             const leaveTypes = unwrap(leaveTypesResponse);
             const leaveBalances = unwrap(leaveBalanceResponse);
-            const leaveRequests = unwrap(leaveRequestsResponse);
+            const leaveUnwrapped = unwrap(leaveRequestsResponse);
+            const leaveRequests = Array.isArray(leaveUnwrapped) ? leaveUnwrapped : (leaveUnwrapped?.leave_records || []);
             const announcements = unwrap(announcementResponse);
             const opportunities = unwrap(opportunitiesResponse);
             const incidents = unwrap(incidentsResponse);

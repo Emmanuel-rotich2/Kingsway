@@ -57,23 +57,21 @@ class StudentAttendanceManager
     }
 
     /**
-     * Get attendance summary for a student grouped by academic year.
+     * Attendance summary for a learner, one row per academic year, by the
+     * shared rule (AttendanceMetrics): school days, not sessions; late counts
+     * as attended; excused absences are shown apart.
      */
     public function getStudentAttendanceSummary($studentId)
     {
-        $sql = "SELECT sae.academic_year_id,
-                       COUNT(*) as total_days,
-                       SUM(CASE WHEN sa.status = 'present' THEN 1 ELSE 0 END) as present_days,
-                       SUM(CASE WHEN sa.status = 'absent' THEN 1 ELSE 0 END) as absent_days,
-                       SUM(CASE WHEN sa.status = 'late' THEN 1 ELSE 0 END) as late_days
-                FROM student_attendance sa
-                JOIN student_academic_enrollments sae ON sa.student_academic_enrollment_id = sae.id
-                WHERE sae.student_id = ?
-                GROUP BY sae.academic_year_id
-                ORDER BY sae.academic_year_id DESC";
+        $sae = ReadReplicaService::qualifiedRef("student_academic_enrollments");
+        $sql = "SELECT sae.academic_year_id, " . AttendanceMetrics::dayColumns('d') . "
+                  FROM " . AttendanceMetrics::studentDays("sa.student_academic_enrollment_id IN (SELECT id FROM {$sae} WHERE student_id = ?)") . " d
+                  JOIN {$sae} sae ON sae.id = d.student_academic_enrollment_id
+                 GROUP BY sae.academic_year_id
+                 ORDER BY sae.academic_year_id DESC";
         $stmt = $this->db->prepare($sql);
         $stmt->execute([$studentId]);
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return array_map(static fn ($r) => ['academic_year_id' => (int) $r['academic_year_id']] + AttendanceMetrics::figures($r), $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -99,58 +97,41 @@ class StudentAttendanceManager
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    /**
-     * Get attendance percentage for a student.
-     */
+    /** A learner's attendance rate (attended school days / marked school days). */
     public function getAttendancePercentage($studentId, $yearId = null)
     {
-        $sql = "SELECT COUNT(*) as total_days, SUM(CASE WHEN sa.status = 'present' THEN 1 ELSE 0 END) as present_days
-                FROM student_attendance sa
-                JOIN student_academic_enrollments sae ON sa.student_academic_enrollment_id = sae.id
-                WHERE sae.student_id = ?";
-        $params = [$studentId];
-        if ($yearId) {
-            $sql .= " AND sae.academic_year_id = ?";
-            $params[] = $yearId;
-        }
-        $stmt = $this->db->prepare($sql);
-        $stmt->execute($params);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        $total = (int) ($row['total_days'] ?? 0);
-        $present = (int) ($row['present_days'] ?? 0);
-        if ($total > 0) {
-            return round(100 * $present / $total, 2);
-        }
-        return 0.0;
+        $sae = ReadReplicaService::qualifiedRef("student_academic_enrollments");
+        $filter = "sa.student_academic_enrollment_id IN (SELECT id FROM {$sae} WHERE student_id = ?" . ($yearId ? " AND academic_year_id = ?" : "") . ")";
+        $stmt = $this->db->prepare("SELECT " . AttendanceMetrics::dayColumns('d') . " FROM " . AttendanceMetrics::studentDays($filter) . " d");
+        $stmt->execute($yearId ? [$studentId, $yearId] : [$studentId]);
+        return AttendanceMetrics::figures($stmt->fetch(PDO::FETCH_ASSOC))['attendance_rate'];
     }
 
     /**
-     * Get students with chronic absenteeism (e.g., >20% absent) in a stream context.
+     * Learners in a stream whose unexcused absences exceed the threshold share
+     * of marked school days. Absences with an approved permission are not
+     * truancy and do not count.
      */
     public function getChronicAbsentees($streamId, $yearId = null, $threshold = 0.2)
     {
-        $sql = "SELECT sae.student_id,
-                        CONCAT(p.first_name, ' ', p.last_name) as student_name,
-                        COUNT(*) as total_days,
-                        SUM(CASE WHEN sa.status = 'absent' THEN 1 ELSE 0 END) as absent_days,
-                        (SUM(CASE WHEN sa.status = 'absent' THEN 1 ELSE 0 END) / COUNT(*)) as absent_ratio
-                FROM " . ReadReplicaService::qualifiedRef("student_attendance") . " sa
-                JOIN " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " sae ON sa.student_academic_enrollment_id = sae.id
-                JOIN " . ReadReplicaService::qualifiedRef("students") . " s ON sae.student_id = s.id
-                JOIN " . ReadReplicaService::qualifiedRef("persons") . " p ON p.id = s.person_id
-                WHERE sae.academic_year_class_stream_id = ?";
-        $params = [$streamId];
-        if ($yearId) {
-            $sql .= " AND sae.academic_year_id = ?";
-            $params[] = $yearId;
-        }
-        $sql .= " GROUP BY sae.student_id, p.first_name, p.last_name
+        $sae = ReadReplicaService::qualifiedRef("student_academic_enrollments");
+        $filter = "sa.student_academic_enrollment_id IN (SELECT id FROM {$sae} WHERE academic_year_class_stream_id = ?" . ($yearId ? " AND academic_year_id = ?" : "") . ")";
+        $sql = "SELECT sae.student_id, CONCAT(p.first_name, ' ', p.last_name) AS student_name, " . AttendanceMetrics::dayColumns('d') . ",
+                       SUM(d.day_rank = 1) / COUNT(*) AS absent_ratio
+                  FROM " . AttendanceMetrics::studentDays($filter) . " d
+                  JOIN {$sae} sae ON sae.id = d.student_academic_enrollment_id
+                  JOIN " . ReadReplicaService::qualifiedRef("students") . " s ON s.id = sae.student_id
+                  JOIN " . ReadReplicaService::qualifiedRef("persons") . " p ON p.id = s.person_id
+                 GROUP BY sae.student_id, p.first_name, p.last_name
                 HAVING absent_ratio > ?
-                ORDER BY absent_ratio DESC";
-        $params[] = $threshold;
+                 ORDER BY absent_ratio DESC";
+        $params = $yearId ? [$streamId, $yearId, (float) $threshold] : [$streamId, (float) $threshold];
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return array_map(static fn ($r) => [
+            'student_id' => (int) $r['student_id'], 'student_name' => $r['student_name'],
+            'absent_ratio' => round((float) $r['absent_ratio'], 3),
+        ] + AttendanceMetrics::figures($r), $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     public function read($studentId, $date = null, $streamId = null)

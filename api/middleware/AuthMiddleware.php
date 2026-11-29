@@ -167,6 +167,10 @@ class AuthMiddleware
             'attendance/gate-event',
             // Protected by ATTENDANCE_WORKER_SECRET rather than staff JWT.
             'attendance/process-register-reminders',
+            // Incident ticket response-time escalation; worker-secret guarded.
+            'tickets/process-sla',
+            // Scheduled verses, prayers and encouragement; worker-secret guarded.
+            'ministry/process-scheduled',
             // Protected by KCB_RECONCILIATION_WORKER_SECRET rather than staff JWT.
             'finance/kcb-reconciliation-worker',
             'finance/extra-charge-obligations-worker',
@@ -389,6 +393,20 @@ class AuthMiddleware
                 );
             } catch (\DomainException $error) {
                 self::deny(403, $error->getMessage());
+            }
+
+            // A staff member under an active suspension is refused on every
+            // request, not only at sign-in (a session opened before the
+            // suspension must stop working too).
+            try {
+                $suspension = \App\API\Services\StaffSuspensionService::activeForUser(
+                    \App\Database\Database::getInstance()->getConnection(), (int) $userId
+                );
+            } catch (\Throwable $error) {
+                $suspension = null;
+            }
+            if ($suspension) {
+                self::deny(403, \App\API\Services\StaffSuspensionService::message($suspension));
             }
 
             // Attach the verified user and canonical session ID for controller

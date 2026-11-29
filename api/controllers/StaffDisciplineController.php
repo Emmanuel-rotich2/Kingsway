@@ -13,8 +13,6 @@ namespace App\API\Controllers;
  */
 final class StaffDisciplineController extends BaseController
 {
-    private const VIEW_PERMS = ['staff_discipline_view', 'staff_discipline_view_all', 'staff_discipline_manage'];
-    private const MANAGE_PERMS = ['staff_discipline_manage', 'staff_discipline_create', 'staff_discipline_edit'];
 
     private ?\App\API\Services\StaffDisciplineService $service = null;
 
@@ -33,8 +31,8 @@ final class StaffDisciplineController extends BaseController
 
     public function getCases($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(...self::VIEW_PERMS)) {
-            return $this->forbidden('Staff discipline view permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canRead((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Staff discipline cases are for the Deputy Head (Discipline), the Headteacher, the School Administrator and the Director.');
         }
         try {
             return $this->success($this->service()->listCases(array_merge($_GET, $data)));
@@ -46,8 +44,8 @@ final class StaffDisciplineController extends BaseController
 
     public function getCase($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(...self::VIEW_PERMS)) {
-            return $this->forbidden('Staff discipline view permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canRead((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Staff discipline cases are for the Deputy Head (Discipline), the Headteacher, the School Administrator and the Director.');
         }
         $caseId = $id !== null ? (int) $id : 0;
         if ($caseId <= 0) {
@@ -67,11 +65,12 @@ final class StaffDisciplineController extends BaseController
 
     public function getContext($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(...self::VIEW_PERMS)) {
-            return $this->forbidden('Staff discipline view permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canRead((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Staff discipline cases are for the Deputy Head (Discipline), the Headteacher, the School Administrator and the Director.');
         }
         try {
-            return $this->success($this->service()->context());
+            return $this->success($this->service()->context()
+                + ['can_manage' => \App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())]);
         } catch (\Throwable $e) {
             \App\API\Services\Logger::legacyError('[StaffDisciplineController] ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
             return $this->badRequest('An internal error occurred.');
@@ -80,8 +79,8 @@ final class StaffDisciplineController extends BaseController
 
     public function postCase($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny('staff_discipline_create', 'staff_discipline_manage')) {
-            return $this->forbidden('Staff discipline create permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Only the Deputy Head (Discipline) can change staff discipline cases.');
         }
         try {
             return $this->success($this->service()->createCase($data, $this->operatorId()));
@@ -95,8 +94,8 @@ final class StaffDisciplineController extends BaseController
 
     public function putCase($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny('staff_discipline_edit', 'staff_discipline_manage', 'staff_discipline_resolve', 'staff_discipline_escalate')) {
-            return $this->forbidden('Staff discipline edit permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Only the Deputy Head (Discipline) can change staff discipline cases.');
         }
         $caseId = $id !== null ? (int) $id : 0;
         if ($caseId <= 0) {
@@ -118,8 +117,8 @@ final class StaffDisciplineController extends BaseController
 
     public function postEscalate($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny('staff_discipline_escalate', 'staff_discipline_manage')) {
-            return $this->forbidden('Staff discipline escalate permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Only the Deputy Head (Discipline) can change staff discipline cases.');
         }
         $caseId = $id !== null ? (int) $id : 0;
         if ($caseId <= 0) {
@@ -139,8 +138,8 @@ final class StaffDisciplineController extends BaseController
 
     public function postResolve($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny('staff_discipline_resolve', 'staff_discipline_manage')) {
-            return $this->forbidden('Staff discipline resolve permission is required.');
+        if (!\App\API\Services\DisciplineReportService::canManage((array) $this->getUserRoleIds())) {
+            return $this->forbidden('Only the Deputy Head (Discipline) can change staff discipline cases.');
         }
         $caseId = $id !== null ? (int) $id : 0;
         if ($caseId <= 0) {

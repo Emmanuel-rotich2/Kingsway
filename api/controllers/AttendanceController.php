@@ -92,6 +92,11 @@ class AttendanceController extends BaseController
      */
     public function getTrends($id = null, $data = [], $segments = [])
     {
+        // School-wide figures and the names of absent learners and staff are
+        // for school leadership, not every signed-in user (parents included).
+        if (!$this->manager->userCanManageAllAttendance()) {
+            return $this->forbidden('School-wide attendance trends are for school leadership.');
+        }
         try {
             $service = $this->contract('App\API\Services\DirectorAnalyticsService');
             $trends = $service->getAttendanceTrends();

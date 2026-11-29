@@ -141,10 +141,9 @@
                             </select>
                         </div>
                         <div class="col-md-4">
-                            <button class="btn btn-primary w-100" data-bs-toggle="modal"
-                                data-bs-target="#assignTeacherModal">
+                            <a class="btn btn-primary w-100" href="home.php?route=assign_subjects_to_teachers">
                                 <i class="bi bi-plus-lg me-1"></i> New Assignment
-                            </button>
+                            </a>
                         </div>
                     </div>
                     <div class="table-responsive">
@@ -193,9 +192,9 @@
             <div class="card">
                 <div class="card-header d-flex justify-content-between align-items-center">
                     <h5 class="mb-0">Schemes of Work</h5>
-                    <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#uploadSowModal">
+                    <a class="btn btn-primary btn-sm" href="home.php?route=schemes_of_work">
                         <i class="bi bi-upload me-1"></i> Upload SOW
-                    </button>
+                    </a>
                 </div>
                 <div class="card-body">
                     <div class="table-responsive">

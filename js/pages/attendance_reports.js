@@ -126,4 +126,5 @@ const attendanceReportsController = {
   }
 };
 window.attendanceReportsController = attendanceReportsController;
-document.addEventListener('DOMContentLoaded', () => attendanceReportsController.init());
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => attendanceReportsController.init());
+else attendanceReportsController.init();

@@ -129,18 +129,31 @@ class StaffAttendanceManager
      */
     public function getAttendancePercentage($staffId, $termId = null, $yearId = null)
     {
-        $sql = "SELECT COUNT(*) as total_days,
-                       SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) as present_days
+        // One status per staff member per day; late counts as present; the
+        // term's (or year's) dates when given, which the old query ignored.
+        $sql = "SELECT COUNT(DISTINCT date) AS total_days,
+                       COUNT(DISTINCT CASE WHEN status IN ('present','late') THEN date END) AS present_days
                 FROM staff_attendance
                 WHERE staff_id = ?";
         $params = [$staffId];
+        $range = null;
+        if ($termId) {
+            $t = $this->db->prepare('SELECT opening_date, closing_date FROM academic_year_terms WHERE id = ?');
+            $t->execute([(int) $termId]);
+            $range = $t->fetch(PDO::FETCH_NUM) ?: null;
+        } elseif ($yearId) {
+            $y = $this->db->prepare('SELECT start_date, end_date FROM academic_years WHERE id = ?');
+            $y->execute([(int) $yearId]);
+            $range = $y->fetch(PDO::FETCH_NUM) ?: null;
+        }
+        if ($range) {
+            $sql .= ' AND date BETWEEN ? AND ?';
+            array_push($params, $range[0], $range[1]);
+        }
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row && $row['total_days'] > 0) {
-            return round(100 * $row['present_days'] / $row['total_days'], 2);
-        }
-        return 0.0;
+        return AttendanceMetrics::rate((int) ($row['present_days'] ?? 0), (int) ($row['total_days'] ?? 0), 2);
     }
 
     /**

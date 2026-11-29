@@ -46,7 +46,7 @@ class StaffLeaveManager extends BaseAPI
         }
 
         try {
-            $this->db->beginTransaction();
+            $ownTx = !$this->db->inTransaction(); if ($ownTx) $this->db->beginTransaction();
 
             $staffStmt = $this->db->prepare(
                 "SELECT s.staff_id AS id, s.staff_type_id, s.staff_status AS status
@@ -57,7 +57,7 @@ class StaffLeaveManager extends BaseAPI
             $staffStmt->execute([$staffId]);
             $staff = $staffStmt->fetch(PDO::FETCH_ASSOC);
             if (!$staff) {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(false, null, 'Active staff member not found');
             }
 
@@ -70,7 +70,7 @@ class StaffLeaveManager extends BaseAPI
             $typeStmt->execute([$leaveTypeId]);
             $leaveType = $typeStmt->fetch(PDO::FETCH_ASSOC);
             if (!$leaveType) {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(false, null, 'Leave type was not found or is inactive');
             }
 
@@ -85,7 +85,7 @@ class StaffLeaveManager extends BaseAPI
             );
             $overlapStmt->execute([$staffId, $endDate, $startDate]);
             if ($overlapStmt->fetchColumn()) {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(false, null, 'The requested dates overlap an existing pending or approved leave');
             }
 
@@ -103,7 +103,7 @@ class StaffLeaveManager extends BaseAPI
                 $usedStmt->execute([$staffId, $leaveTypeId, $startDate]);
                 $used = (int) $usedStmt->fetchColumn();
                 if (($used + $daysRequested) > $allowed) {
-                    $this->db->rollBack();
+                    if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                     return formatResponse(
                         false,
                         null,
@@ -117,11 +117,15 @@ class StaffLeaveManager extends BaseAPI
                 }
             }
 
+            // Management placing a staff member on leave: approved at once.
+            $placed = !empty($data['placed_by_management']);
+            $requestedBy = !empty($data['requested_by']) ? (int) $data['requested_by'] : null;
             $stmt = $this->db->prepare(
                 "INSERT INTO staff_leaves
                     (staff_id, leave_type_id, leave_type, start_date, end_date,
-                     days_requested, reason, relief_staff_id, status, attachments_folder)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)"
+                     days_requested, reason, relief_staff_id, requested_by, on_behalf, recommendation,
+                     placed_by_management, status, approved_by, approved_at, attachments_folder)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             );
             $stmt->execute([
                 $staffId,
@@ -132,11 +136,18 @@ class StaffLeaveManager extends BaseAPI
                 $daysRequested,
                 $reason,
                 !empty($data['relief_staff_id']) ? (int) $data['relief_staff_id'] : null,
+                $requestedBy,
+                !empty($data['on_behalf']) ? 1 : 0,
+                !empty($data['recommendation']) ? mb_substr(trim((string) $data['recommendation']), 0, 3000) : null,
+                $placed ? 1 : 0,
+                $placed ? 'approved' : 'pending',
+                $placed ? $requestedBy : null,
+                $placed ? date('Y-m-d H:i:s') : null,
                 $data['attachments_folder'] ?? null,
             ]);
 
             $leaveId = (int) $this->db->lastInsertId();
-            $this->db->commit();
+            if ($ownTx) $this->db->commit();
             $this->logAction('create', $leaveId, 'Staff leave request submitted');
 
             return formatResponse(true, [
@@ -147,10 +158,10 @@ class StaffLeaveManager extends BaseAPI
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'days_requested' => $daysRequested,
-                'status' => 'pending',
-            ], 'Leave request created successfully');
+                'status' => $placed ? 'approved' : 'pending',
+            ], $placed ? 'Staff member placed on leave' : 'Leave request created successfully');
         } catch (Throwable $error) {
-            if ($this->db->inTransaction()) {
+            if (!empty($ownTx) && $this->db->inTransaction()) {
                 $this->db->rollBack();
             }
             return $this->handleException($error);
@@ -162,9 +173,17 @@ class StaffLeaveManager extends BaseAPI
         try {
             $where = [];
             $params = [];
-            if (!empty($filters['staff_id'])) {
+            if (!empty($filters['staff_id']) && !empty($filters['or_requested_by'])) {
+                // The Headteacher and Deputies: their own leave and what they filed for others.
+                $where[] = '(sl.staff_id = ? OR sl.requested_by = ?)';
+                $params[] = (int) $filters['staff_id'];
+                $params[] = (int) $filters['or_requested_by'];
+            } elseif (!empty($filters['staff_id'])) {
                 $where[] = 'sl.staff_id = ?';
                 $params[] = (int) $filters['staff_id'];
+            } elseif (array_key_exists('staff_id', $filters)) {
+                // A staff-less account asking for "own" leave sees nothing, not everyone's.
+                $where[] = '1 = 0';
             }
             if (!empty($filters['status'])) {
                 $where[] = 'sl.status = ?';
@@ -179,6 +198,8 @@ class StaffLeaveManager extends BaseAPI
                            lt.name AS leave_type_name, lt.code AS leave_type_code,
                            sl.start_date, sl.end_date, sl.days_requested, sl.reason,
                            sl.status, sl.approved_at, sl.rejection_reason, sl.created_at,
+                           sl.on_behalf, sl.recommendation, sl.placed_by_management, sl.requested_by,
+                           CONCAT_WS(' ', rp.first_name, rp.last_name) AS requested_by_name,
                            CONCAT_WS(' ', p.first_name, p.last_name) AS staff_name,
                            s.staff_no,
                            CONCAT_WS(' ', ap.first_name, ap.last_name) AS approved_by_name
@@ -188,7 +209,9 @@ class StaffLeaveManager extends BaseAPI
                     INNER JOIN " . ReadReplicaService::qualifiedRef("leave_types") . " lt ON lt.id = sl.leave_type_id
                     LEFT JOIN users au ON au.id = sl.approved_by
                     LEFT JOIN " . ReadReplicaService::qualifiedRef("staff") . " approver ON approver.person_id = au.person_id
-                    LEFT JOIN " . ReadReplicaService::qualifiedRef("persons") . " ap ON ap.id = approver.person_id";
+                    LEFT JOIN " . ReadReplicaService::qualifiedRef("persons") . " ap ON ap.id = approver.person_id
+                    LEFT JOIN users ru ON ru.id = sl.requested_by
+                    LEFT JOIN " . ReadReplicaService::qualifiedRef("persons") . " rp ON rp.id = ru.person_id";
             if ($where) {
                 $sql .= ' WHERE ' . implode(' AND ', $where);
             }
@@ -246,16 +269,16 @@ class StaffLeaveManager extends BaseAPI
         }
 
         try {
-            $this->db->beginTransaction();
+            $ownTx = !$this->db->inTransaction(); if ($ownTx) $this->db->beginTransaction();
             $stmt = $this->db->prepare('SELECT * FROM staff_leaves WHERE id = ? FOR UPDATE');
             $stmt->execute([$leaveId]);
             $leave = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$leave) {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(false, null, 'Leave request not found');
             }
             if ($leave['status'] !== 'pending') {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(false, null, 'Only pending leave requests can be updated');
             }
 
@@ -276,12 +299,12 @@ class StaffLeaveManager extends BaseAPI
                 $data['rejection_reason'] ?? null,
                 $leaveId,
             ]);
-            $this->db->commit();
+            if ($ownTx) $this->db->commit();
             $this->logAction('update', $leaveId, "Leave request {$status}");
 
             return formatResponse(true, ['id' => $leaveId, 'status' => $status], 'Leave request updated');
         } catch (Throwable $error) {
-            if ($this->db->inTransaction()) {
+            if (!empty($ownTx) && $this->db->inTransaction()) {
                 $this->db->rollBack();
             }
             return $this->handleException($error);
@@ -350,7 +373,7 @@ class StaffLeaveManager extends BaseAPI
     public function cancelLeaveRequest($leaveId, $data = []): array
     {
         try {
-            $this->db->beginTransaction();
+            $ownTx = !$this->db->inTransaction(); if ($ownTx) $this->db->beginTransaction();
             $stmt = $this->db->prepare(
                 "SELECT id, status FROM staff_leaves
                  WHERE id = ? AND status IN ('pending', 'approved')
@@ -359,7 +382,7 @@ class StaffLeaveManager extends BaseAPI
             $stmt->execute([(int) $leaveId]);
             $leave = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$leave) {
-                $this->db->rollBack();
+                if ($ownTx && $this->db->inTransaction()) $this->db->rollBack();
                 return formatResponse(
                     false,
                     null,
@@ -377,7 +400,7 @@ class StaffLeaveManager extends BaseAPI
                     ?: 'Cancelled by staff',
                 (int) $leaveId,
             ]);
-            $this->db->commit();
+            if ($ownTx) $this->db->commit();
             $this->logAction('update', (int) $leaveId, 'Cancelled leave request');
 
             return formatResponse(true, [
@@ -385,7 +408,7 @@ class StaffLeaveManager extends BaseAPI
                 'status' => 'cancelled',
             ], 'Leave request cancelled successfully');
         } catch (Throwable $error) {
-            if ($this->db->inTransaction()) {
+            if (!empty($ownTx) && $this->db->inTransaction()) {
                 $this->db->rollBack();
             }
             return $this->handleException($error);

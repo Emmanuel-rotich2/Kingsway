@@ -25,9 +25,9 @@ use Throwable;
  */
 final class FoodStoreService
 {
-    /** Director, School Administrator, Food Store Manager. */
-    public const MANAGE_ROLES = [3, 4, 71];
-    /** Also the Headteacher, Accountant, Cateress and kitchen staff (read only). */
+    /** Cateress (food is hers), Food Store Manager, School Administrator, Director. */
+    public const MANAGE_ROLES = [3, 4, 16, 71];
+    /** Also the Headteacher, Accountant and kitchen staff (read only). */
     public const VIEW_ROLES = [3, 4, 5, 10, 16, 32, 71];
     public const MEALS = ['breakfast', 'snack', 'lunch', 'dinner'];
     private const MOVEMENTS = ['receive', 'issue', 'spoil', 'count'];

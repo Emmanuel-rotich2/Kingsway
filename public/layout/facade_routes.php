@@ -63,6 +63,7 @@ return [
         'activities'       => 'parents/activities.php',
         'attendance'       => 'parents/attendance.php',
         'messages'         => 'parents/messages.php',
+        'tickets'          => 'parents/tickets.php',
         'documents'        => 'parents/documents.php',
         'downloads'        => 'parents/downloads.php',
         'fees'             => 'parents/fees.php',

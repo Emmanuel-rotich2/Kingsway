@@ -718,7 +718,7 @@ class AuthAPI extends BaseAPI
             // A teacher can hold multiple simultaneous roles (for example
             // class teacher + subject teacher). Build one deduplicated menu
             // from every assigned role instead of using only the primary role.
-            $sidebarItems = $this->getHardcodedSidebarItemsForRoles($roleIds ?: [($primaryRoleId ?? 0)]);
+            $sidebarItems = \App\API\Services\SidebarConfigReader::forUser($this->getHardcodedSidebarItemsForRoles($roleIds ?: [($primaryRoleId ?? 0)]), (int) $userId);
             if ($sidebarItems === null) {
                 // Fallback only if a role has no entry in role_sidebars.php
                 $sidebarItems = [];
@@ -1008,7 +1008,7 @@ class AuthAPI extends BaseAPI
         $dashboardKey = null;
 
         // Fast path: use hardcoded sidebar if defined for this role (no DB queries needed)
-        $hardcodedSidebar = $this->getHardcodedSidebarItemsForRoles($roleIds ?: [($primaryRoleId ?? 0)]);
+        $hardcodedSidebar = \App\API\Services\SidebarConfigReader::forUser($this->getHardcodedSidebarItemsForRoles($roleIds ?: [($primaryRoleId ?? 0)]), (int) ($userData['id'] ?? 0));
         if ($hardcodedSidebar !== null) {
             $sidebarItems = $hardcodedSidebar;
         }
@@ -1734,6 +1734,12 @@ class AuthAPI extends BaseAPI
         );
         if (($context['state'] ?? '') === 'deactivated') {
             return 'This staff account has been deactivated by an administrator. Please contact an administrator.';
+        }
+        // A suspended staff member cannot sign in (or refresh a session) on
+        // the days of the suspension.
+        $suspension = \App\API\Services\StaffSuspensionService::activeForUser($this->db, $userId);
+        if ($suspension) {
+            return \App\API\Services\StaffSuspensionService::message($suspension);
         }
         return null;
     }

@@ -17,7 +17,61 @@ const CounselingRecordsController = {
       return;
     }
     this.bindEvents();
+    this.bindNewSession();
     await this.loadData();
+  },
+
+  esc(v) { return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); },
+
+  /** The "New Session" form: pick a learner or staff member, record the session. */
+  bindNewSession() {
+    const btn = document.getElementById("newSessionBtn");
+    const form = document.getElementById("newSessionForm");
+    if (!btn || !form) return;
+    const people = { student: [], staff: [] };
+    const fill = () => {
+      const who = document.getElementById("nsWho").value;
+      document.getElementById("nsPeople").innerHTML = people[who].map((p) => `<option value="${this.esc(p.label)}"></option>`).join("");
+      document.getElementById("nsPerson").value = "";
+    };
+    btn.addEventListener("click", async () => {
+      if (!people.student.length && !people.staff.length) {
+        try {
+          const res = await window.API.apiCall("/students/counseling-meta", "GET", null, {}, { checkPermission: false });
+          const meta = res?.data ?? res ?? {};
+          people.student = (meta.students || []).map((s) => ({ id: s.id, label: `${s.full_name} (${s.admission_no || "no admission no."})` }));
+          people.staff = (meta.staff || []).map((s) => ({ id: s.id, label: s.full_name }));
+        } catch (e) { window.showNotification?.(e.message || "Could not load learners and staff.", "danger"); return; }
+      }
+      form.reset();
+      const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+      document.getElementById("nsDate").value = now.toISOString().slice(0, 16);
+      fill();
+      bootstrap.Modal.getOrCreateInstance(document.getElementById("newSessionModal")).show();
+    });
+    document.getElementById("nsWho").addEventListener("change", fill);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const who = document.getElementById("nsWho").value;
+      const match = people[who].find((p) => p.label === document.getElementById("nsPerson").value.trim());
+      if (!match) { window.showNotification?.("Choose the person from the list.", "warning"); document.getElementById("nsPerson").focus(); return; }
+      const summary = document.getElementById("nsSummary").value.trim();
+      if (!summary) { window.showNotification?.("Write what was discussed.", "warning"); document.getElementById("nsSummary").focus(); return; }
+      const body = {
+        counselee_type: who, [who === "staff" ? "staff_id" : "student_id"]: match.id,
+        session_date: document.getElementById("nsDate").value.replace("T", " ") + ":00",
+        session_type: document.getElementById("nsType").value, summary,
+        action_plan: document.getElementById("nsPlan").value.trim() || null,
+        follow_up_date: document.getElementById("nsFollow").value || null,
+        confidential_notes: document.getElementById("nsPrivate").value.trim() || null,
+      };
+      try {
+        await window.API.apiCall("/counseling/session", "POST", body, {}, { checkPermission: false });
+        bootstrap.Modal.getInstance(document.getElementById("newSessionModal"))?.hide();
+        window.showNotification?.("Session recorded.", "success");
+        await this.loadData();
+      } catch (err) { window.showNotification?.(err.message || "The session could not be saved.", "danger"); }
+    });
   },
 
   bindEvents() {
@@ -246,8 +300,7 @@ const CounselingRecordsController = {
   },
 };
 
-document.addEventListener("DOMContentLoaded", () =>
-  CounselingRecordsController.init(),
-);
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => CounselingRecordsController.init());
+else CounselingRecordsController.init();
 
 window.CounselingRecordsController = CounselingRecordsController;

@@ -1,246 +1,167 @@
 /**
- * Chaplain / Counselor Dashboard Controller
- * Uses the canonical CounselingAPI summary; no dashboard-specific service.
+ * Chaplain's desk: today's scripture and prayer, the themes, the ministry
+ * schedule with a composer, pastoral care figures and active counselling
+ * cases. Writes go to /api/ministry/save (the server checks the role).
  */
 (() => {
-    const unwrap = (response) => {
-        let value = response;
-        for (let depth = 0; depth < 4; depth += 1) {
-            if (value && typeof value === 'object' && !Array.isArray(value)
-                && Object.prototype.hasOwnProperty.call(value, 'data')) {
-                value = value.data;
-                continue;
-            }
-            break;
-        }
-        return value;
-    };
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => { const d = document.createElement('div'); d.textContent = String(v ?? ''); return d.innerHTML; };
+  const unwrap = (r) => { let v = r; for (let i = 0; i < 3 && v && typeof v === 'object' && !Array.isArray(v) && 'data' in v; i += 1) v = v.data; return v || {}; };
+  const call = (p, m = 'GET', b = null, q = {}) => window.API.apiCall(p, m, b, q, { checkPermission: false });
+  const notify = (m, t = 'info') => (window.showNotification ? window.showNotification(m, t === 'error' ? 'danger' : t) : window.API?.showNotification?.(m, t));
+  const day = (d) => { if (!d) return ''; const x = new Date(`${String(d).slice(0, 10)}T00:00:00`); return isNaN(x) ? esc(d) : x.toLocaleDateString('en-KE', { weekday: 'short', day: 'numeric', month: 'short' }); };
+  const KIND = { verse: 'Verse', prayer: 'Prayer', encouragement: 'Encouragement', theme_term: 'Term theme', theme_year: 'Year theme' };
+  const STATUS = { draft: ['Draft', 'secondary'], scheduled: ['Scheduled', 'warning text-dark'], shared: ['Shared', 'success'], archived: ['Withdrawn', 'light text-dark border'] };
 
-    const controller = DashboardBaseController.create({
-        controllerName: 'ChaplainDashboardController',
-        rootId: 'counselorDashboard',
-        refreshButtonId: 'counselorDashboardRefresh',
-        stateId: 'counselorDashboardState',
-        scopeId: 'counselorDashboardScope',
-        lastUpdatedId: 'counselorDashboardLastUpdated',
-        defaultPeriod: 'week',
-        viewSpec: { entity: 'dashboards', view: 'school-counselor-chaplain-references', input: (filters) => filters },
+  const Desk = {
+    list: null, today: null,
 
-        composeFromSources(sources = {}) {
-            const summary = sources.summary || {};
-            const byType = Array.isArray(summary.by_type) ? summary.by_type : [];
-            const trend = Array.isArray(summary.session_trend) ? summary.session_trend : [];
-            const referralSources = Array.isArray(summary.referrals_by_source) ? summary.referrals_by_source : [];
-            const byGrade = Array.isArray(summary.cases_by_grade) ? summary.cases_by_grade : [];
+    async init() {
+      const root = $('chaplainDesk');
+      if (!root || root.dataset.ready) return;
+      root.dataset.ready = '1';
+      if (window.AuthContext?.ready) await window.AuthContext.ready();
+      const now = new Date();
+      const h = now.getHours();
+      const name = window.AuthContext?.getUser?.()?.first_name || '';
+      $('cdGreeting').textContent = `${h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'}${name ? `, ${name}` : ''}`;
+      $('cdDate').textContent = now.toLocaleDateString('en-KE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      root.addEventListener('click', (e) => this.onClick(e));
+      document.querySelectorAll('input[name="cdKind"]').forEach((r) => r.addEventListener('change', () => this.onKind()));
+      $('cdComposeModal').addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) this.save(b.dataset.act); });
+      await Promise.all([this.loadMinistry(), this.loadCare()]);
+    },
 
-            return {
-                meta: { scope_label: 'Student Wellbeing' },
-                cards: {
-                    open_cases: Number(summary.open_cases || summary.active || 0),
-                    urgent_cases: Number(summary.urgent_cases || 0),
-                    follow_ups_due: Number(summary.follow_ups_due || 0),
-                    sessions_this_month: Number(summary.sessions_this_month || 0),
-                    resolved_and_closed: Number(summary.completed || 0),
-                    referrals: Number(summary.referrals || 0)
-                },
-                charts: {
-                    by_type: {
-                        labels: byType.map((row) => row.case_type || 'Other'),
-                        data: byType.map((row) => Number(row.case_count || 0))
-                    },
-                    session_trend: {
-                        labels: trend.map((row) => row.month || 'Unknown'),
-                        data: trend.map((row) => Number(row.session_count || 0))
-                    },
-                    referral_sources: {
-                        labels: referralSources.map((row) => row.source || 'Not specified'),
-                        data: referralSources.map((row) => Number(row.case_count || 0))
-                    },
-                    by_grade: {
-                        labels: byGrade.map((row) => row.grade || 'Unassigned'),
-                        data: byGrade.map((row) => Number(row.case_count || 0))
-                    }
-                },
-                tables: {
-                    active_cases: Array.isArray(summary.active_cases) ? summary.active_cases : [],
-                    follow_ups: Array.isArray(summary.follow_ups) ? summary.follow_ups : [],
-                    recent_referrals: Array.isArray(summary.recent_referrals) ? summary.recent_referrals : [],
-                    status_breakdown: Array.isArray(summary.by_status) ? summary.by_status : []
-                },
-                recent_sessions: Array.isArray(summary.recent_sessions) ? summary.recent_sessions : []
-            };
-        },
+    async loadMinistry() {
+      try {
+        const [t, l] = await Promise.all([call('/ministry/today'), call('/ministry/messages')]);
+        this.today = unwrap(t); this.list = unwrap(l);
+        this.renderToday(); this.renderThemes(); this.renderSchedule();
+      } catch (e) {
+        $('cdVerse').innerHTML = `<p class="cd-empty">${esc(e.message || 'Could not load the ministry messages.')}</p>`;
+      }
+    },
 
-        async apiMethod(filters = {}) {
-            const summary = unwrap(await window.API.counseling.getSummary(filters)) || {};
-            return this.composeFromSources({ summary }, this, filters);
-        },
+    renderToday() {
+      const v = this.today.verse; const p = this.today.prayer;
+      $('cdVerseKicker').textContent = v && !v.is_today ? `Latest verse (${day(v.share_date)})` : 'Verse of the day';
+      $('cdVerse').innerHTML = v
+        ? `<blockquote>${esc(v.body)}</blockquote><div class="cd-ref">${esc(v.scripture_ref || '')}${v.bible_version ? ` (${esc(v.bible_version)})` : ''}</div>`
+        : '<p class="cd-empty mb-3">No verse shared today yet.</p><button class="btn btn-light btn-sm" type="button" data-compose="verse">Share today\'s verse</button>';
+      $('cdPrayerKicker').textContent = p && !p.is_today ? `Latest prayer (${day(p.share_date)})` : 'Prayer of the day';
+      $('cdPrayer').innerHTML = p
+        ? `<p>${esc(p.body)}</p>`
+        : '<p class="cd-empty">No prayer shared today yet.</p><div><button class="btn btn-light btn-sm" type="button" data-compose="prayer">Share a prayer</button></div>';
+    },
 
-        cards: [
-            { id: 'chpOpenCases', path: 'cards.open_cases', subtitleId: 'chpOpenCasesSub', subtitle: 'Open or in progress' },
-            { id: 'chpUrgentCases', path: 'cards.urgent_cases', subtitleId: 'chpUrgentSub', subtitle: 'Urgent priority' },
-            { id: 'chpFollowUps', path: 'cards.follow_ups_due', subtitleId: 'chpFollowUpsSub', subtitle: 'Due or overdue' },
-            { id: 'chpSessionsWeek', path: 'cards.sessions_this_month', subtitleId: 'chpSessionsSub', subtitle: 'Recorded counseling sessions' },
-            { id: 'chpResolvedMonth', path: 'cards.resolved_and_closed', subtitleId: 'chpResolvedSub', subtitle: 'Cases resolved or closed' },
-            { id: 'chpReferrals', path: 'cards.referrals', subtitleId: 'chpReferralsSub', subtitle: 'This period' }
-        ],
-        chartDefinitions: [
-            { id: 'chpTypeChart', path: 'charts.by_type', label: 'Cases', type: 'doughnut', showLegend: true },
-            { id: 'chpTrendChart', path: 'charts.session_trend', label: 'Sessions', type: 'line' },
-            { id: 'chpReferralChart', path: 'charts.referral_sources', label: 'Referrals', type: 'doughnut', showLegend: true },
-            { id: 'chpGradeChart', path: 'charts.by_grade', label: 'Cases', type: 'bar' }
-        ],
-        tableDefinitions: [
-            {
-                bodyId: 'chpCasesBody',
-                path: 'tables.active_cases',
-                emptyText: 'No active counseling cases.',
-                columns: [
-                    { key: 'case_code' },
-                    { key: 'counselee_name' },
-                    { key: 'case_type' },
-                    {
-                        key: 'priority',
-                        render: (value, row, instance) => instance.badge(value, {
-                            low: 'secondary', medium: 'info', high: 'warning', urgent: 'danger'
-                        })
-                    },
-                    {
-                        key: 'status',
-                        render: (value, row, instance) => instance.badge(value, {
-                            open: 'danger', in_progress: 'warning', resolved: 'success', closed: 'secondary'
-                        })
-                    },
-                    { key: 'next_follow_up_at', format: 'date' }
-                ]
-            },
-            {
-                bodyId: 'chpFollowUpBody',
-                path: 'tables.follow_ups',
-                emptyText: 'No follow-ups due.',
-                columns: [
-                    { key: 'counselee_name' },
-                    { key: 'case_code' },
-                    { key: 'case_type' },
-                    { key: 'next_follow_up_at', format: 'date' },
-                    {
-                        key: 'status',
-                        render: (value, row, instance) => instance.badge(value, {
-                            open: 'danger', in_progress: 'warning', resolved: 'success', closed: 'secondary'
-                        })
-                    }
-                ]
-            },
-            {
-                bodyId: 'chpReferralsBody',
-                path: 'tables.recent_referrals',
-                emptyText: 'No referrals received in this period.',
-                columns: [
-                    { key: 'opened_at', format: 'date' },
-                    { key: 'counselee_name' },
-                    { key: 'referred_by' },
-                    { key: 'title' },
-                    {
-                        key: 'status',
-                        render: (value, row, instance) => instance.badge(value, {
-                            open: 'danger', in_progress: 'warning', resolved: 'success', closed: 'secondary'
-                        })
-                    }
-                ]
-            },
-            {
-                bodyId: 'chpOutcomeBody',
-                rows: (data) => {
-                    const rows = (data.tables && Array.isArray(data.tables.status_breakdown))
-                        ? data.tables.status_breakdown
-                        : [];
-                    const total = rows.reduce((sum, row) => sum + Number(row.case_count || 0), 0);
-                    return rows.map((row) => ({
-                        ...row,
-                        percent: total > 0
-                            ? `${((Number(row.case_count || 0) / total) * 100).toFixed(1)}%`
-                            : '0.0%'
-                    }));
-                },
-                emptyText: 'No case outcome data for this period.',
-                columns: [
-                    { key: 'status' },
-                    { key: 'case_count', format: 'number' },
-                    { key: 'percent' }
-                ]
-            }
-        ],
+    renderThemes() {
+      const block = (t, label, kind) => (t
+        ? `<small>${label}</small><h2>${esc(t.title || t.body)}</h2>${t.title ? `<div class="small">${esc(t.body)}</div>` : ''}${t.scripture_ref ? `<div class="small text-success fw-semibold mt-1">${esc(t.scripture_ref)}</div>` : ''}`
+        : `<small>${label}</small><h2 class="text-muted">Not set</h2><button class="btn btn-sm btn-outline-success" type="button" data-compose="${kind}">Set the ${label.toLowerCase()}</button>`);
+      $('cdThemeYear').innerHTML = block(this.today.theme_year, 'Theme of the year', 'theme_year');
+      $('cdThemeTerm').innerHTML = block(this.today.theme_term, 'Theme of the term', 'theme_term');
+    },
 
-        afterRender(data) {
-            this.renderSessionTimeline(Array.isArray(data.recent_sessions) ? data.recent_sessions : []);
-            this.renderWellbeingFlags();
-            void this.loadChaplaincySummary();
-        },
+    renderSchedule() {
+      const rows = (this.list.messages || []).slice(0, 12);
+      $('cdSchedule').innerHTML = rows.length ? rows.map((m) => {
+        const [label, tone] = STATUS[m.status] || [m.status, 'secondary'];
+        const when = m.share_date ? day(m.share_date) : esc(m.period_label || '');
+        const audience = { everyone: 'Staff and parents', staff: 'Staff', parents: 'Parents' }[m.audience];
+        return `<li><div class="cd-day">${when}</div>
+          <div class="cd-text"><strong>${esc(KIND[m.kind] || m.kind)}</strong>${m.scripture_ref ? ` · ${esc(m.scripture_ref)}` : ''}${m.title ? ` · ${esc(m.title)}` : ''}<span>${esc(m.body.length > 140 ? `${m.body.slice(0, 140)}…` : m.body)}</span><span>${esc(audience)}${m.status === 'shared' ? `, ${Number(m.recipients || 0)} notified` : ''}</span></div>
+          <div class="text-end"><span class="badge bg-${tone}">${label}</span><div class="mt-1 d-flex gap-1 justify-content-end">
+            ${m.status !== 'shared' && m.status !== 'archived' ? `<button class="btn btn-sm btn-link p-0" type="button" data-edit="${m.id}">Edit</button> <button class="btn btn-sm btn-link p-0" type="button" data-share="${m.id}">Share now</button>` : ''}
+            ${m.status !== 'archived' ? `<button class="btn btn-sm btn-link p-0 text-danger" type="button" data-archive="${m.id}">Withdraw</button>` : ''}</div></div></li>`;
+      }).join('') : '<li class="d-block text-muted">Nothing shared or scheduled yet. Start with today\'s verse.</li>';
+    },
 
-        async loadChaplaincySummary() {
-            let summary = null;
-            try {
-                summary = unwrap(await window.API.chaplaincy.getDashboardSummary()) || {};
-            } catch (error) {
-                console.error('[ChaplainDashboardController] Chaplaincy summary failed:', error);
-                return;
-            }
+    async loadCare() {
+      const [c, s] = await Promise.allSettled([window.API.counseling.getSummary({}), window.API.chaplaincy.getDashboardSummary()]);
+      const care = c.status === 'fulfilled' ? unwrap(c.value) : {};
+      const chap = s.status === 'fulfilled' ? unwrap(s.value) : {};
+      const cards = care.cards || care;
+      const base = window.APP_BASE || '';
+      const row = (label, value, route, alert) => `<dt>${route ? `<a href="${esc(base)}/home.php?route=${route}">${esc(label)}</a>` : esc(label)}</dt><dd class="${alert && Number(value) > 0 ? 'cd-alert' : ''}">${Number(value || 0).toLocaleString()}</dd>`;
+      $('cdCare').innerHTML = row('Open counselling cases', cards.open_cases ?? care.active, 'counseling_cases')
+        + row('Urgent cases', cards.urgent_cases ?? care.urgent_cases, 'counseling_cases', true)
+        + row('Follow-ups due', cards.follow_ups_due ?? care.follow_ups_due, 'counseling_records', true)
+        + row('Pastoral follow-ups overdue', chap.pastoral_followups_overdue, 'chaplaincy_pastoral', true)
+        + row('Open pastoral visits', chap.open_pastoral_visits, 'chaplaincy_pastoral');
+      $('cdChapel').innerHTML = row('Sabbath services', chap.sabbath_services_this_week, 'chaplaincy_programs')
+        + row('Programme sessions', chap.program_sessions_this_week, 'chaplaincy_programs')
+        + row('Active groups', chap.active_groups, 'chaplaincy_department')
+        + row('Baptised learners', chap.baptized_learners, null);
+      const cases = Array.isArray(care.active_cases) ? care.active_cases.slice(0, 8) : [];
+      const tone = { low: 'secondary', medium: 'info', high: 'warning text-dark', urgent: 'danger' };
+      $('cdCases').innerHTML = cases.length ? cases.map((r) => `<tr><td>${esc(r.case_code)}</td><td>${esc(r.counselee_name)}</td><td>${esc(r.case_type)}</td><td><span class="badge bg-${tone[r.priority] || 'secondary'}">${esc(r.priority)}</span></td><td>${esc(String(r.status || '').replace(/_/g, ' '))}</td></tr>`).join('')
+        : '<tr><td colspan="5" class="text-muted text-center py-3">No active counselling cases.</td></tr>';
+    },
 
-            const cards = [
-                ['chpSabbathWeek', 'chpSabbathWeekSub', summary.sabbath_services_this_week, 'this week'],
-                ['chpSessionsWeek2', 'chpSessionsWeek2Sub', summary.program_sessions_this_week, 'this week'],
-                ['chpAttendanceWeek', 'chpAttendanceWeekSub', summary.attendance_recorded_this_week, 'present marks']
-            ];
-            cards.forEach(([id, subId, value, sub]) => {
-                this.setText(id, this.formatValue(Number(value || 0), 'number'));
-                this.setText(subId, sub);
-            });
+    onClick(e) {
+      const c = e.target.closest('[data-compose]'); if (c) return this.compose(c.dataset.compose);
+      const ed = e.target.closest('[data-edit]'); if (ed) return this.compose(null, (this.list.messages || []).find((m) => String(m.id) === ed.dataset.edit));
+      const sh = e.target.closest('[data-share]'); if (sh) return this.act(`/ministry/${sh.dataset.share}/share`, 'Shared. Everyone has been notified.');
+      const ar = e.target.closest('[data-archive]'); if (ar) return this.archive(ar.dataset.archive);
+    },
 
-            const membersCards = [
-                ['chpActiveGroups', 'chpActiveGroupsSub', summary.active_groups, 'Pathfinders, AY, choirs…'],
-                ['chpGroupMembers', 'chpGroupMembersSub', summary.active_group_members, 'students & staff'],
-                ['chpPastoralOverdue', 'chpPastoralOverdueSub', summary.pastoral_followups_overdue, 'open / follow-up visits'],
-                ['chpBaptized', 'chpBaptizedSub', summary.baptized_learners, 'spiritual profile']
-            ];
-            membersCards.forEach(([id, subId, value, sub]) => {
-                this.setText(id, this.formatValue(Number(value || 0), 'number'));
-                this.setText(subId, sub);
-            });
-        },
+    compose(kind, msg = null) {
+      $('cdComposeForm').reset();
+      $('cdId').value = msg?.id || '';
+      const k = msg?.kind || kind || 'verse';
+      document.querySelector(`input[name="cdKind"][value="${k}"]`).checked = true;
+      const terms = this.list?.terms || []; const years = this.list?.years || [];
+      $('cdTermSel').innerHTML = terms.map((t) => `<option value="${t.id}" ${t.id === (msg?.academic_year_term_id ? Number(msg.academic_year_term_id) : this.list.current_term_id) ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+      $('cdYearSel').innerHTML = years.map((y) => `<option value="${y.id}" ${y.id === (msg?.academic_year_id ? Number(msg.academic_year_id) : this.list.current_year_id) ? 'selected' : ''}>${esc(y.name)}</option>`).join('');
+      const today = new Date(); const iso = new Date(today.getTime() - today.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+      $('cdShareDate').min = iso;
+      $('cdShareDate').value = msg?.share_date || iso;
+      if (msg) { $('cdTitle').value = msg.title || ''; $('cdBody').value = msg.body || ''; $('cdRef').value = msg.scripture_ref || ''; $('cdVersion').value = msg.bible_version || ''; $('cdAudience').value = msg.audience; }
+      this.onKind();
+      bootstrap.Modal.getOrCreateInstance($('cdComposeModal')).show();
+    },
 
-        renderSessionTimeline(sessions) {
-            const timeline = document.getElementById('chpTimeline');
-            if (!timeline) {
-                return;
-            }
-            if (!sessions.length) {
-                timeline.innerHTML = '<div class="text-center text-muted py-3"><i class="bi bi-inbox me-2"></i>No sessions recorded in this period.</div>';
-                return;
-            }
-            timeline.innerHTML = sessions.map((session) => `
-                <div class="dash-tl-item mb-3">
-                    <div class="dash-tl-head d-flex justify-content-between align-items-center">
-                        <strong>${this.escapeHtml(session.counselee_name || 'Anonymous')}</strong>
-                        <span class="text-muted small">${this.escapeHtml(String(session.session_date || '').slice(0, 10))}</span>
-                    </div>
-                    <div class="small text-muted">
-                        ${this.escapeHtml(session.session_type || 'Session')}
-                        ${session.case_code ? `<span class="badge bg-light text-dark ms-2">${this.escapeHtml(session.case_code)}</span>` : ''}
-                    </div>
-                </div>
-            `).join('');
-        },
+    kind() { return document.querySelector('input[name="cdKind"]:checked')?.value || 'verse'; },
 
-        renderWellbeingFlags() {
-            const body = document.getElementById('chpWellbeingBody');
-            if (!body) {
-                return;
-            }
-            body.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-4"><i class="bi bi-check2-circle me-2"></i>No wellbeing flags recorded.</td></tr>';
-        }
-    });
+    onKind() {
+      const k = this.kind();
+      const theme = k.startsWith('theme');
+      $('cdBodyLabel').textContent = { verse: 'Verse', prayer: 'Prayer', encouragement: 'Message', theme_term: 'What the theme means', theme_year: 'What the theme means' }[k];
+      $('cdTitleWrap').hidden = k === 'verse' || k === 'prayer';
+      $('cdRefWrap').hidden = k === 'prayer';
+      $('cdDateWrap').hidden = theme;
+      $('cdTermWrap').hidden = k !== 'theme_term';
+      $('cdYearWrap').hidden = k !== 'theme_year';
+      $('cdScheduleBtn').hidden = theme;
+      $('cdHelp').textContent = theme ? 'The theme shows on the desk and the parent portal for the whole period. Share it to notify everyone.'
+        : 'Share now to notify everyone at once, or schedule it: it goes out at 6 in the morning on its day.';
+    },
 
-    window.ChaplainDashboardController = controller;
-    window.counselorDashboardController = controller;
-    DashboardBaseController.boot(controller, 'ChaplainDashboardController');
+    async save(action) {
+      const k = this.kind();
+      const body = { id: $('cdId').value || null, kind: k, title: $('cdTitle').value.trim(), body: $('cdBody').value.trim(), scripture_ref: $('cdRef').value.trim(),
+        bible_version: $('cdVersion').value.trim(), share_date: $('cdShareDate').value, audience: $('cdAudience').value,
+        academic_year_term_id: $('cdTermSel').value, academic_year_id: $('cdYearSel').value, action };
+      try {
+        const r = unwrap(await call('/ministry/save', 'POST', body));
+        bootstrap.Modal.getOrCreateInstance($('cdComposeModal')).hide();
+        notify(r.status === 'shared' ? `Shared with ${Number(r.recipients || 0)} people.` : r.status === 'scheduled' ? `Scheduled for ${day(r.share_date)}.` : 'Saved as a draft.', 'success');
+        await this.loadMinistry();
+      } catch (e) { notify(e.message, 'error'); }
+    },
+
+    async act(path, done) {
+      try { await call(path, 'POST', {}); notify(done, 'success'); await this.loadMinistry(); } catch (e) { notify(e.message, 'error'); }
+    },
+
+    async archive(id) {
+      const ok = window.confirmAction ? await window.confirmAction('Withdraw message', 'Withdraw this message? It will no longer show to staff and parents.', { confirmText: 'Withdraw', danger: true }) : true;
+      if (ok) this.act(`/ministry/${id}/archive`, 'Withdrawn.');
+    },
+  };
+
+  window.ChaplainDashboardController = Desk;
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => Desk.init());
+  else Desk.init();
 })();

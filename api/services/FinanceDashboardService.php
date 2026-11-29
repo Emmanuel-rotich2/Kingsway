@@ -83,6 +83,144 @@ final class FinanceDashboardService
         ];
     }
 
+    /**
+     * The Bursar (Accountant) dashboard for one term: billed, allocated,
+     * cash received, outstanding, credit and unreconciled M-Pesa; what needs
+     * attention; daily collections against the run rate that clears the
+     * balance by closing day; ageing; receipts by method; collection by
+     * class; the M-Pesa exceptions and the learners most overdue.
+     */
+    public function bursar(?int $yearId, ?int $termId): array
+    {
+        $year = $this->year($yearId);
+        if (!$year) return ['year' => null];
+        $yid = (int) $year['id'];
+        $t = $this->db->prepare('SELECT id, term_id, opening_date, closing_date FROM ' . ReadReplicaService::qualifiedRef('academic_year_terms') . ' WHERE academic_year_id = ? ORDER BY opening_date');
+        $t->execute([$yid]);
+        $terms = $t->fetchAll(PDO::FETCH_ASSOC);
+        $names = [];
+        foreach ($this->db->query('SELECT id, name FROM terms')->fetchAll(PDO::FETCH_ASSOC) as $n) $names[(int) $n['id']] = $n['name'];
+        $today = date('Y-m-d');
+        $term = null;
+        foreach ($terms as $row) if ($termId && (int) $row['id'] === $termId) $term = $row;
+        if (!$term) {
+            // The term in session, else the term just closed, else the first.
+            foreach ($terms as $row) if ($row['opening_date'] && $row['opening_date'] <= $today) $term = $row;
+            $term = $term ?? ($terms[0] ?? null);
+        }
+        $years = array_map(static fn ($y) => ['id' => (int) $y['id'], 'code' => $y['year_code']],
+            $this->db->query('SELECT id, year_code FROM ' . ReadReplicaService::qualifiedRef('academic_years') . ' ORDER BY start_date DESC')->fetchAll(PDO::FETCH_ASSOC));
+        $termList = array_map(static fn ($r) => ['id' => (int) $r['id'], 'name' => ($names[(int) $r['term_id']] ?? 'Term') . ', ' . $year['year_code'],
+            'opening_date' => $r['opening_date'], 'closing_date' => $r['closing_date']], $terms);
+        if (!$term) return ['year' => ['id' => $yid, 'code' => $year['year_code']], 'years' => $years, 'terms' => $termList, 'term' => null];
+        $tid = (int) $term['id'];
+        $from = (string) ($term['opening_date'] ?: $year['start_date']);
+        $close = (string) ($term['closing_date'] ?: $year['end_date']);
+        $to = min($close, $today);
+
+        $fb = ReadReplicaService::qualifiedRef('student_fee_balances');
+        $k = $this->db->prepare("SELECT COALESCE(SUM(amount_due - amount_waived), 0) AS billed, COALESCE(SUM(amount_paid + amount_credited), 0) AS allocated,
+                    COALESCE(SUM(amount_paid), 0) AS paid_in,
+                    COALESCE(SUM(CASE WHEN balance > 0 THEN balance ELSE 0 END), 0) AS outstanding,
+                    COALESCE(SUM(CASE WHEN balance < 0 THEN -balance ELSE 0 END), 0) AS credit,
+                    COUNT(DISTINCT CASE WHEN balance > 0 AND days_overdue > 0 THEN student_id END) AS overdue_learners,
+                    COALESCE(SUM(CASE WHEN balance > 0 AND days_overdue <= 30 THEN balance ELSE 0 END), 0) AS a1,
+                    COUNT(DISTINCT CASE WHEN balance > 0 AND days_overdue <= 30 THEN student_id END) AS n1,
+                    COALESCE(SUM(CASE WHEN balance > 0 AND days_overdue BETWEEN 31 AND 60 THEN balance ELSE 0 END), 0) AS a2,
+                    COUNT(DISTINCT CASE WHEN balance > 0 AND days_overdue BETWEEN 31 AND 60 THEN student_id END) AS n2,
+                    COALESCE(SUM(CASE WHEN balance > 0 AND days_overdue BETWEEN 61 AND 90 THEN balance ELSE 0 END), 0) AS a3,
+                    COUNT(DISTINCT CASE WHEN balance > 0 AND days_overdue BETWEEN 61 AND 90 THEN student_id END) AS n3,
+                    COALESCE(SUM(CASE WHEN balance > 0 AND days_overdue > 90 THEN balance ELSE 0 END), 0) AS a4,
+                    COUNT(DISTINCT CASE WHEN balance > 0 AND days_overdue > 90 THEN student_id END) AS n4
+               FROM {$fb} WHERE academic_year_term_id = ?");
+        $k->execute([$tid]);
+        $f = array_map('floatval', $k->fetch(PDO::FETCH_ASSOC) ?: []);
+
+        // Cash that came in for fees during the term (moves between learners net out).
+        $pay = ReadReplicaService::qualifiedRef('payments');
+        $c = $this->db->prepare("SELECT DATE(payment_date) AS d, method, COUNT(*) AS n, SUM(amount) AS total FROM {$pay}
+                                  WHERE status = 'confirmed' AND COALESCE(NULLIF(payment_purpose, ''), 'fees') = 'fees'
+                                    AND method <> 'internal_transfer' AND payment_date BETWEEN ? AND ?
+                                  GROUP BY DATE(payment_date), method");
+        $c->execute([$from, $to . ' 23:59:59']);
+        $byDay = []; $byMethod = []; $cash = 0.0;
+        foreach ($c->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $amt = (float) $r['total']; $cash += $amt;
+            $byDay[$r['d']] = ($byDay[$r['d']] ?? 0) + $amt;
+            $m = in_array($r['method'], ['mpesa', 'bank_transfer', 'cash', 'cheque'], true) ? $r['method'] : 'other';
+            $byMethod[$m]['amount'] = ($byMethod[$m]['amount'] ?? 0) + $amt;
+            $byMethod[$m]['count'] = ($byMethod[$m]['count'] ?? 0) + (int) $r['n'];
+        }
+        $days = [];
+        $start = max($from, date('Y-m-d', strtotime($to . ' -29 days')));
+        for ($d = $start; $d <= $to; $d = date('Y-m-d', strtotime($d . ' +1 day'))) $days[] = ['date' => $d, 'amount' => round($byDay[$d] ?? 0, 2)];
+        $daysLeft = $close >= $today ? max(1, (int) ((strtotime($close) - strtotime($today)) / 86400) + 1) : 0;
+        $target = $daysLeft ? round(($f['outstanding'] ?? 0) / $daysLeft, 2) : null;
+
+        $mp = ReadReplicaService::qualifiedRef('mpesa_transactions');
+        $ex = $this->db->query("SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM {$mp}
+                                 WHERE status <> 'reconciled' AND matching_status IN ('unmatched','conflict','needs_review','duplicate')")->fetch(PDO::FETCH_ASSOC);
+        $exList = $this->db->query("SELECT id, mpesa_code, amount, transaction_date, matching_status FROM {$mp}
+                                     WHERE status <> 'reconciled' AND matching_status IN ('unmatched','conflict','needs_review','duplicate')
+                                     ORDER BY transaction_date DESC LIMIT 5")->fetchAll(PDO::FETCH_ASSOC);
+
+        $cls = $this->db->prepare(
+            "SELECT c.name AS class_name, SUM(b.amount_paid + b.amount_credited) AS collected, SUM(b.amount_due - b.amount_waived) AS billed
+               FROM {$fb} b
+               JOIN " . ReadReplicaService::qualifiedRef('student_academic_enrollments') . " sae ON sae.id = b.student_academic_enrollment_id
+               LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_class_streams') . " aycs ON aycs.id = sae.academic_year_class_stream_id
+               LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_classes') . " ayc ON ayc.id = aycs.academic_year_class_id
+               LEFT JOIN " . ReadReplicaService::qualifiedRef('classes') . " c ON c.id = ayc.class_id
+              WHERE b.academic_year_term_id = ?
+              GROUP BY c.id, c.name ORDER BY MIN(c.id), c.name");
+        $cls->execute([$tid]);
+        $byClass = array_map(static function ($r) {
+            $billed = (float) $r['billed']; $col = (float) $r['collected'];
+            return ['class' => $r['class_name'] ?: 'No class', 'collected' => round($col, 2), 'billed' => round($billed, 2), 'rate' => $billed > 0 ? round(min(100, $col * 100 / $billed), 1) : null];
+        }, $cls->fetchAll(PDO::FETCH_ASSOC));
+
+        $ov = $this->db->prepare("SELECT b.student_id, b.balance, b.days_overdue, d.admission_no, d.full_name, d.class_name
+                                    FROM {$fb} b
+                                    LEFT JOIN " . ReadReplicaService::qualifiedRef('student_directory') . " d ON d.enrollment_id = b.student_academic_enrollment_id
+                                   WHERE b.academic_year_term_id = ? AND b.balance > 0 AND b.days_overdue > 0
+                                   ORDER BY b.days_overdue DESC, b.balance DESC LIMIT 5");
+        $ov->execute([$tid]);
+
+        $allocated = $f['allocated'] ?? 0;
+        $mismatch = round(max(0, ($f['paid_in'] ?? 0) - $cash), 2);
+        $methodLabels = ['mpesa' => 'M-Pesa', 'bank_transfer' => 'Bank transfer', 'cash' => 'Cash', 'cheque' => 'Cheque', 'other' => 'Other'];
+        return [
+            'year' => ['id' => $yid, 'code' => $year['year_code']],
+            'years' => $years,
+            'terms' => $termList,
+            'term' => ['id' => $tid, 'name' => ($names[(int) $term['term_id']] ?? 'Term') . ', ' . $year['year_code'], 'from' => $from, 'to' => $close, 'days_left' => $daysLeft],
+            'kpis' => [
+                'billed' => round($f['billed'] ?? 0, 2), 'allocated' => round($allocated, 2), 'cash_received' => round($cash, 2),
+                'outstanding' => round($f['outstanding'] ?? 0, 2), 'credit' => round($f['credit'] ?? 0, 2),
+                'mpesa_exceptions' => (int) ($ex['n'] ?? 0), 'mpesa_exceptions_amount' => round((float) ($ex['total'] ?? 0), 2),
+            ],
+            'attention' => [
+                'mpesa_exceptions' => ['count' => (int) ($ex['n'] ?? 0), 'amount' => round((float) ($ex['total'] ?? 0), 2)],
+                'overdue_learners' => (int) ($f['overdue_learners'] ?? 0),
+                'allocated_above_cash' => $mismatch,
+            ],
+            'daily' => ['days' => $days, 'target_per_day' => $target],
+            'ageing' => [
+                ['label' => '0 to 30 days', 'amount' => round($f['a1'] ?? 0, 2), 'learners' => (int) ($f['n1'] ?? 0)],
+                ['label' => '31 to 60 days', 'amount' => round($f['a2'] ?? 0, 2), 'learners' => (int) ($f['n2'] ?? 0)],
+                ['label' => '61 to 90 days', 'amount' => round($f['a3'] ?? 0, 2), 'learners' => (int) ($f['n3'] ?? 0)],
+                ['label' => 'Over 90 days', 'amount' => round($f['a4'] ?? 0, 2), 'learners' => (int) ($f['n4'] ?? 0)],
+            ],
+            'methods' => array_map(static fn ($k) => ['method' => $methodLabels[$k], 'amount' => round($byMethod[$k]['amount'] ?? 0, 2), 'count' => (int) ($byMethod[$k]['count'] ?? 0)], array_keys($methodLabels)),
+            'by_class' => $byClass,
+            'mpesa_exceptions' => array_map(static fn ($r) => ['id' => (int) $r['id'], 'code' => $r['mpesa_code'], 'amount' => round((float) $r['amount'], 2),
+                'date' => $r['transaction_date'], 'age_days' => max(0, (int) floor((time() - strtotime((string) $r['transaction_date'])) / 86400)), 'status' => $r['matching_status']], $exList),
+            'overdue' => array_map(static fn ($r) => ['student_id' => (int) $r['student_id'], 'admission_no' => $r['admission_no'], 'name' => $r['full_name'],
+                'class' => $r['class_name'], 'balance' => round((float) $r['balance'], 2), 'days_overdue' => (int) $r['days_overdue']], $ov->fetchAll(PDO::FETCH_ASSOC)),
+            'generated_at' => date('Y-m-d H:i:s'),
+        ];
+    }
+
     private function year(?int $id): ?array
     {
         $ref = ReadReplicaService::qualifiedRef('academic_years');

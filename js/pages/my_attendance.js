@@ -63,7 +63,8 @@ const MyAttendanceController = {
                 API.staff.getLeaveRequests({}).catch(() => []),
             ]);
             this.records = Array.isArray(history) ? history : (history?.records || history?.data || []);
-            const leaveRows = Array.isArray(leave) ? leave : (leave?.data || leave?.requests || []);
+            const leaveData = leave?.data ?? leave;
+            const leaveRows = Array.isArray(leaveData) ? leaveData : (leaveData?.leave_records || leaveData?.requests || []);
             this.leaveDays = leaveRows
                 .filter((l) => String(l.status) === 'approved' && String(l.end_date || '') >= from && String(l.start_date || '') <= to)
                 .reduce((sum, l) => sum + (Number(l.days_requested || l.days || 0) || 0), 0);
