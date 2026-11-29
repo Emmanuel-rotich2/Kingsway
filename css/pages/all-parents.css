@@ -1,0 +1,13 @@
+/* All Parents: printing the parent view (family + fee breakdown) prints only
+   that, landscape, so the wide fee table fits an A4 page. */
+@media print {
+  body.kw-print-parent-detail * { visibility: hidden !important; }
+  body.kw-print-parent-detail #parentDetailPrint,
+  body.kw-print-parent-detail #parentDetailPrint * { visibility: visible !important; }
+  body.kw-print-parent-detail #parentDetailPrint { position: absolute; left: 0; top: 0; width: 100%; }
+  body.kw-print-parent-detail .modal-dialog { max-width: 100% !important; margin: 0 !important; }
+  body.kw-print-parent-detail .modal-body { overflow: visible !important; }
+  body.kw-print-parent-detail #pdFeeTable { font-size: 10px; }
+  body.kw-print-parent-detail #pdFeeTable tr { break-inside: avoid; }
+}
+@page { size: A4 landscape; margin: 10mm; }

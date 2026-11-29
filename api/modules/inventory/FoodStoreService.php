@@ -25,10 +25,10 @@ use Throwable;
  */
 final class FoodStoreService
 {
-    /** Cateress (food is hers), Food Store Manager, School Administrator, Director. */
-    public const MANAGE_ROLES = [3, 4, 16, 71];
+    /** Food Store Manager (also the catering lead), School Administrator, Director. */
+    public const MANAGE_ROLES = [3, 4, 71];
     /** Also the Headteacher, Accountant and kitchen staff (read only). */
-    public const VIEW_ROLES = [3, 4, 5, 10, 16, 32, 71];
+    public const VIEW_ROLES = [3, 4, 5, 10, 32, 71];
     public const MEALS = ['breakfast', 'snack', 'lunch', 'dinner'];
     private const MOVEMENTS = ['receive', 'issue', 'spoil', 'count'];
 
@@ -334,7 +334,7 @@ final class FoodStoreService
     {
         $date = $this->date($d['date'] ?? null);
         $to = mb_substr(trim((string) ($d['issued_to'] ?? '')), 0, 120);
-        if ($to === '') throw new RuntimeException('Say who took the food, for example the Cateress or the cook on duty.');
+        if ($to === '') throw new RuntimeException('Say who took the food, for example the cook on duty.');
         $meal = (string) ($d['meal_type'] ?? '');
         if ($meal !== '' && !in_array($meal, self::MEALS, true)) throw new RuntimeException('Choose the meal the food is for.');
         $doc = mb_substr(trim((string) ($d['document_no'] ?? '')), 0, 60) ?: null;

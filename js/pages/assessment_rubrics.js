@@ -26,13 +26,11 @@ const RubricsController = {
             window.location.href = (window.APP_BASE || '') + '/index.php';
             return;
         }
-        const teacher = (window.AuthContext?.getRoles?.() || []).some(role => [7,8,9].includes(Number(role?.id || role)) || /teacher|intern/i.test(String(role?.name || role)));
-        if (!teacher && !window.AuthContext?.hasPermission?.('academics_manage') &&
-            !window.AuthContext?.hasPermission?.('assessments_rubric_manage') &&
-            !window.AuthContext?.hasPermission?.('assessments_manage')) {
-            return showNotification('Access denied.', 'error');
-        }
-        this.canManage = !teacher || window.AuthContext?.hasPermission?.('assessments_rubric_manage');
+        // RBAC (the server checks the same): only assessment_rubrics_manage
+        // (and the School Administrator) create, edit and delete rubrics and
+        // tools; everyone else who can open the page reads, and proposes changes.
+        const teacher = (window.AuthContext?.getRoles?.() || []).some(role => [7, 8, 9].includes(Number(role?.id || role)) || /teacher|intern/i.test(String(role?.name || role)));
+        this.canManage = Boolean(window.AuthContext?.canAct?.('assessment_rubrics_manage'));
         document.querySelectorAll('[data-curriculum-manage]').forEach(node => node.classList.toggle('d-none', !this.canManage));
         this.setupEventListeners();
         const note = document.getElementById('rubricScopeNote');
@@ -149,11 +147,13 @@ const RubricsController = {
     },
 
     openToolModal() {
+        if (!this.canManage) { showNotification('You do not have permission to change assessment rubrics. Propose a change instead.', 'warning'); return; }
         document.getElementById('assessmentToolForm')?.reset();
         bootstrap.Modal.getOrCreateInstance(document.getElementById('assessmentToolModal')).show();
     },
 
     async saveTool() {
+        if (!this.canManage) { showNotification('You do not have permission to change assessment rubrics. Propose a change instead.', 'warning'); return; }
         const payload = {
             tool_name: document.getElementById('toolName').value.trim(),
             tool_code: document.getElementById('toolCode').value.trim(),
@@ -295,6 +295,7 @@ const RubricsController = {
     },
 
     openModal(id) {
+        if (!this.canManage) { showNotification('You do not have permission to change assessment rubrics. Propose a change instead.', 'warning'); return; }
         const modalEl = document.getElementById('rubricModal');
         if (!modalEl) return;
         const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
@@ -328,6 +329,7 @@ const RubricsController = {
     },
 
     async save() {
+        if (!this.canManage) { showNotification('You do not have permission to change assessment rubrics. Propose a change instead.', 'warning'); return; }
         const id = document.getElementById('rubricId').value;
         const toolId = document.getElementById('rubricTool').value;
         const criteriaName = document.getElementById('rubricCriteria').value.trim();
@@ -357,6 +359,7 @@ const RubricsController = {
     },
 
     async delete(id) {
+        if (!this.canManage) { showNotification('You do not have permission to change assessment rubrics. Propose a change instead.', 'warning'); return; }
         if (!(await window.confirmAction('Confirm Deletion', 'Delete this rubric criterion? This action cannot be undone.', { confirmText: 'Delete', danger: true }))) return;
         try {
             await callAPI(`/api/academic/assessment-rubrics/${id}`, 'DELETE');

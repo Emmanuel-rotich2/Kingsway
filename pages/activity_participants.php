@@ -1,62 +1,66 @@
 <?php
-/* Activity Participants — participant registration for activities. */
-
+/**
+ * Activities & Participants (Talent Development).
+ * The school's activities by category (sports, games, competitions, clubs,
+ * music, drama ...), extra-curricular or core-curricular, and the learners
+ * taking part in each: register, withdraw, export and print.
+ */
 ?>
 
-<div class="container-fluid px-4 py-4">
+<div class="container-fluid px-4 py-4" id="activityParticipantsPage">
 
-  <div class="d-flex align-items-center justify-content-between mb-4 flex-wrap gap-3">
+  <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
     <div>
-      <h4 class="fw-bold mb-0"><i class="bi bi-person-plus text-success me-2"></i>Activity Participants</h4>
-      <p class="text-muted small mb-0 mt-1">Register students for activities and manage participation.</p>
+      <h4 class="fw-bold mb-0"><i class="bi bi-trophy text-success me-2"></i>Activities &amp; Participants</h4>
+      <p class="text-muted small mb-0 mt-1">Every school activity by category, and the learners taking part in each.</p>
+    </div>
+    <div class="d-flex gap-2 d-print-none">
+      <a class="btn btn-sm btn-outline-success" href="?route=manage_activities"><i class="bi bi-gear me-1"></i>Manage activities</a>
+      <a class="btn btn-sm btn-success" href="?route=create_activity" data-year-write><i class="bi bi-plus-lg me-1"></i>New activity</a>
     </div>
   </div>
 
-  <div class="row g-4">
-    <div class="col-lg-4">
-      <div class="bg-white border rounded-3 p-4">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-person-plus-fill text-success me-2"></i>Register Participant</h6>
-        <form id="apForm" data-kw-onsubmit="activityParticipantsController.save(event)">
-          <div class="mb-3">
-            <label class="form-label">Activity *</label>
-            <select class="form-select" id="apActivity" required></select>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Student *</label>
-            <select class="form-select" id="apStudent" required></select>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Role</label>
-            <input type="text" class="form-control" id="apRole" placeholder="e.g. Member, Captain">
-          </div>
-          <button class="btn btn-success w-100" id="apBtn" type="submit" data-year-write><i class="bi bi-check-lg me-1"></i>Register</button>
-        </form>
-      </div>
+  <!-- Filters: the list follows them as they change (no load button). -->
+  <div class="d-flex flex-wrap gap-2 mb-3 d-print-none">
+    <div class="btn-group btn-group-sm" role="group" aria-label="Curricular type" id="apCurricular">
+      <button type="button" class="btn btn-outline-secondary active" data-curricular="">All</button>
+      <button type="button" class="btn btn-outline-secondary" data-curricular="extra">Extra-curricular</button>
+      <button type="button" class="btn btn-outline-secondary" data-curricular="core">Core-curricular</button>
     </div>
-    <div class="col-lg-8">
-      <div class="d-flex gap-2 mb-3 align-items-center">
-        <select class="form-select form-select-sm" id="apFilterActivity" style="max-width: 240px;">
-          <option value="">All activities</option>
-        </select>
-        <select class="form-select form-select-sm" id="apFilterStatus" style="max-width: 160px;">
-          <option value="">All statuses</option>
-          <option>active</option><option>pending</option><option>withdrawn</option>
-        </select>
-        <button class="btn btn-outline-success btn-sm" data-kw-onclick="activityParticipantsController.load()"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
-      </div>
-      <div class="bg-white border rounded-3 overflow-hidden">
-        <div class="table-responsive">
-          <table class="table table-hover align-middle mb-0">
-            <thead class="table-light"><tr>
-              <th>Adm No</th><th>Student</th><th>Class</th><th>Activity</th><th>Role</th><th>Status</th><th></th>
-            </tr></thead>
-            <tbody id="apBody"><tr><td colspan="7" class="text-center py-4 text-muted"><div class="spinner-border spinner-border-sm me-2"></div>Loading…</td></tr></tbody>
-          </table>
+    <select class="form-select form-select-sm" id="apCategory" style="max-width: 240px;" aria-label="Category">
+      <option value="">All categories</option>
+    </select>
+    <select class="form-select form-select-sm" id="apActivityStatus" style="max-width: 180px;" aria-label="Activity status">
+      <option value="">All statuses</option>
+      <option value="planned">Planned</option>
+      <option value="ongoing">Ongoing</option>
+      <option value="completed">Completed</option>
+      <option value="cancelled">Cancelled</option>
+    </select>
+    <input type="search" class="form-control form-control-sm" id="apSearch" style="max-width: 220px;" placeholder="Search activities" aria-label="Search activities">
+  </div>
+
+  <div class="row g-3">
+    <!-- Activities, grouped by category -->
+    <div class="col-lg-5 d-print-none">
+      <div class="bg-white border rounded-3">
+        <div class="d-flex justify-content-between align-items-center px-3 py-2 border-bottom">
+          <span class="fw-semibold small">Activities</span>
+          <span class="badge bg-light text-dark border" id="apActivityCount">0</span>
+        </div>
+        <div id="apActivities" class="list-group list-group-flush" style="max-height: 70vh; overflow-y: auto;">
+          <div class="text-center text-muted small py-4"><div class="spinner-border spinner-border-sm me-2"></div>Loading activities…</div>
         </div>
       </div>
     </div>
-  </div>
 
+    <!-- Selected activity and its participants -->
+    <div class="col-lg-7">
+      <div class="bg-white border rounded-3 p-3" id="apDetail">
+        <div class="text-muted small py-4 text-center">Choose an activity to see its participants.</div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <?php asset_script($appBase, 'js/pages/activity_participants.js'); ?>

@@ -163,11 +163,6 @@
           window.location.href = (window.APP_BASE || "") + "/home.php?route=manage_students";
         }));
       }
-      if (this.actions.includes("promotion_tools")) {
-        target.appendChild(button("Promotion", "bi-arrow-up-circle", () => {
-          window.location.href = (window.APP_BASE || "") + "/home.php?route=student_promotion";
-        }));
-      }
       if (this.actions.includes("transport_attendance")) {
         target.appendChild(button("Attendance", "bi-clipboard-check", () => {
           window.location.href = (window.APP_BASE || "") + "/home.php?route=transport_passengers";

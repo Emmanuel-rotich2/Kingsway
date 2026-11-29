@@ -501,7 +501,6 @@ return [
                 ['label' => 'Photo Capture', 'url' => 'photo_capture'],     // learner and staff photos: camera or files
                 ['label' => 'Family Groups', 'url' => 'manage_family_groups'],
                 ['label' => 'Special Needs', 'url' => 'special_needs'],
-                ['label' => 'Student Promotion', 'url' => 'student_promotion'],          // end-of-year promotion
                 ['label' => 'Alumni Management', 'url' => 'alumni_management'],
                 ['label' => 'Student Clearance', 'url' => 'student_clearance'],   // leavers cleared before the leaving certificate
             ]
@@ -1098,7 +1097,7 @@ return [
                 ['label' => 'Academic Students', 'url' => 'academic_students'],
                 ['label' => 'Performance Overview', 'url' => 'student_performance'],
                 ['label' => 'Class Records', 'url' => 'class_records'],   // class x year x learning area x term, and the cohort over the years
-                ['label' => 'Student Promotion', 'url' => 'student_promotion'],
+                ['label' => 'Student Clearance', 'url' => 'student_clearance'],   // sign the Deputy Headteacher line of leavers' clearance
                 ['label' => 'Special Needs', 'url' => 'special_needs'],
                 ['label' => 'Student Leadership', 'url' => 'student_leadership'],
             ]
@@ -1768,8 +1767,10 @@ return [
     ],
 
     // =========================================================================
-    // 14 — Uniform Store Manager
-    // Uniform catalogue, stock, sales, purchasing, promotion and tailoring.
+    // 14 — Uniforms & Merchandise Shop Manager
+    // The school shop (outside the school compound): uniforms and school
+    // merchandise: catalogue, stock, sales, orders, purchasing, promotion and
+    // tailoring. Not school property (Inventory Manager, 74), not food (71).
     // =========================================================================
     14 => [
         ['label' => 'Dashboard', 'url' => 'store_manager_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
@@ -1848,11 +1849,14 @@ return [
     ],
 
     // =========================================================================
-    // 71 — Food Store Manager
-    // Food receipts, daily issues/consumption, stock sufficiency and purchasing.
+    // 71 — Food Store Manager (also the school's catering lead; the Cateress
+    // role was folded into this one on 2026-11-29). Often one of the kitchen
+    // staff. Food store (receipts, daily issues, stock, purchasing) AND the
+    // kitchen: menus, meals and boarders' meal quantities.
     // =========================================================================
     71 => [
         ['label' => 'Dashboard', 'url' => 'food_store_manager_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
 
         // MY HR — every staff member's own payslip, leave, attendance and incident reports.
         [
@@ -1880,6 +1884,18 @@ return [
             ]
         ],
         [
+            'label' => 'Kitchen & Meals',
+            'url' => null,
+            'icon' => 'fas fa-utensils',
+            'subitems' => [
+                ['label' => 'Menu Planning', 'url' => 'menu_planning'],
+                ['label' => 'Today\'s Menu', 'url' => 'todays_menu'],
+                ['label' => 'Weekly Menu', 'url' => 'weekly_menu'],
+                ['label' => 'Dishes', 'url' => 'manage_menus'],
+                ['label' => 'Boarding Students', 'url' => 'catering_boarding_students'], // meal quantities only
+            ]
+        ],
+        [
             'label' => 'Suppliers & Purchasing',
             'url' => null,
             'icon' => 'fas fa-truck',
@@ -1895,7 +1911,9 @@ return [
             'icon' => 'fas fa-chart-bar',
             'subitems' => [
                 ['label' => 'Food Consumption Report', 'url' => 'report_food_consumption_trend'],
+                ['label' => 'Meal Statistics', 'url' => 'meal_statistics'],
                 ['label' => 'Purchase Reports', 'url' => 'purchase_reports'],
+                ['label' => 'Analytics Catalogue', 'url' => 'analytics_catalogue'],
             ]
         ],
         ['label' => 'My Messages', 'url' => 'communications/messages_inbox', 'icon' => 'fas fa-comments', 'subitems' => []],
@@ -1908,6 +1926,7 @@ return [
     // =========================================================================
     72 => [
         ['label' => 'Dashboard', 'url' => 'librarian_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
 
         // MY HR — every staff member's own payslip, leave, attendance and incident reports.
         [
@@ -1937,11 +1956,15 @@ return [
     ],
 
     // =========================================================================
-    // 16 — Cateress / Catering Manager
-    // Menu planning, food store, daily meals, suppliers
+    // 74 — Inventory Manager (school property)
+    // Desks, chairs, furniture, equipment, stationery and other school
+    // property: the general store, stock movements, requisitions from
+    // departments, purchasing and reports. Not food (Food Store Manager) and
+    // not uniforms/merchandise (the shop outside the school, role 14).
     // =========================================================================
-    16 => [
-        ['label' => 'Dashboard', 'url' => 'catering_manager_cook_lead_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+    74 => [
+        ['label' => 'Dashboard', 'url' => 'inventory_manager_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
 
         // MY HR — every staff member's own payslip, leave, attendance and incident reports.
         [
@@ -1956,63 +1979,46 @@ return [
                 ['label' => 'Report Indiscipline', 'url' => 'report_indiscipline'],
             ]
         ],
-
         [
-            'label' => 'Menu & Food',
+            'label' => 'School Property',
             'url' => null,
-            'icon' => 'fas fa-utensils',
+            'icon' => 'fas fa-chair',
             'subitems' => [
-                ['label' => 'Menu Planning', 'url' => 'menu_planning'],
-                ['label' => 'Today\'s Menu', 'url' => 'todays_menu'],
-                ['label' => 'Weekly Menu', 'url' => 'weekly_menu'],
-                ['label' => 'Dishes', 'url' => 'manage_menus'],
+                ['label' => 'Property & Items', 'url' => 'manage_inventory'],
+                ['label' => 'Stock Movements', 'url' => 'manage_stock'],
+                ['label' => 'Low Stock', 'url' => 'low_stock_alerts'],
             ]
         ],
-
         [
-            'label' => 'Food Store',
+            'label' => 'Requisitions',
             'url' => null,
-            'icon' => 'fas fa-warehouse',
+            'icon' => 'fas fa-clipboard-list',
             'subitems' => [
-                ['label' => 'Food Store', 'url' => 'food_store'],
-                ['label' => 'Stock Count', 'url' => 'food_stock_levels'],
-                ['label' => 'Reorder List', 'url' => 'food_low_stock'],
-                ['label' => 'Deliveries', 'url' => 'food_orders'],
+                ['label' => 'Requisitions', 'url' => 'manage_requisitions'],
             ]
         ],
-
         [
-            'label' => 'Suppliers',
+            'label' => 'Suppliers & Purchasing',
             'url' => null,
             'icon' => 'fas fa-truck',
             'subitems' => [
-                ['label' => 'Catering Suppliers', 'url' => 'vendors'],
-                ['label' => 'Food Purchase Orders', 'url' => 'purchase_orders'],
+                ['label' => 'Suppliers', 'url' => 'vendors'],
+                ['label' => 'Purchase Orders', 'url' => 'purchase_orders'],
+                ['label' => 'Goods Received', 'url' => 'goods_received'],
             ]
         ],
-
-        [
-            'label' => 'Students',
-            'url' => null,
-            'icon' => 'fas fa-user-graduate',
-            'subitems' => [
-                ['label' => 'Boarding Students', 'url' => 'catering_boarding_students'], // meal quantities only
-            ]
-        ],
-
         [
             'label' => 'Reports & Analytics',
             'url' => null,
             'icon' => 'fas fa-chart-bar',
             'subitems' => [
-                ['label' => 'Analytics Catalogue', 'url' => 'analytics_catalogue'],
-                ['label' => 'Meal Statistics', 'url' => 'meal_statistics'],
-                ['label' => 'Food Consumption', 'url' => 'food_consumption'],
+                ['label' => 'Inventory Reports', 'url' => 'inventory_reports'],
+                ['label' => 'Stock Reports', 'url' => 'stock_reports'],
+                ['label' => 'Stock Levels', 'url' => 'report_inventory_stock_levels'],
+                ['label' => 'Purchase Reports', 'url' => 'purchase_reports'],
             ]
         ],
-
         ['label' => 'My Messages', 'url' => 'communications/messages_inbox', 'icon' => 'fas fa-comments', 'subitems' => []],
-        ['label' => 'Announcements', 'url' => 'manage_announcements', 'icon' => 'fas fa-bullhorn', 'subitems' => []],
         ['label' => 'School Calendar', 'url' => 'academic_calendar', 'icon' => 'fas fa-calendar-alt', 'subitems' => []],
     ],
 
@@ -2023,6 +2029,7 @@ return [
     // =========================================================================
     18 => [
         ['label' => 'Dashboard', 'url' => 'matron_housemother_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
         ['label' => 'QR Scanner', 'url' => 'qr-scanner', 'icon' => 'fas fa-qrcode', 'subitems' => []],
 
         // ADMISSIONS — Boarding Master assigns dorm after Admin creates student record
@@ -2132,6 +2139,7 @@ return [
     // =========================================================================
     21 => [
         ['label' => 'Dashboard', 'url' => 'hod_talent_development_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
 
         // MY HR — every staff member's own payslip, leave, attendance and incident reports.
         [
@@ -2176,9 +2184,8 @@ return [
             'url' => null,
             'icon' => 'fas fa-user-graduate',
             'subitems' => [
-                ['label' => 'Activity Participants', 'url' => 'all_students'],
-                ['label' => 'Participant Registration', 'url' => 'activity_participants'],
-                ['label' => 'Achievement Records', 'url' => 'activity_achievements'],
+                ['label' => 'Activity Participants', 'url' => 'activity_participants'],
+                                ['label' => 'Achievement Records', 'url' => 'activity_achievements'],
             ]
         ],
 
@@ -2446,6 +2453,7 @@ return [
     // =========================================================================
     63 => [
         ['label' => 'Dashboard', 'url' => 'deputy_head_discipline_dashboard', 'icon' => 'fas fa-tachometer-alt', 'subitems' => []],
+        ['label' => 'Student Clearance', 'url' => 'student_clearance', 'icon' => 'fas fa-clipboard-check', 'subitems' => []],   // sign this department's line of leavers' clearance
 
         // SECURITY — oversight of the gate and of security incidents.
         [

@@ -1232,9 +1232,28 @@ return $this->serverError('An internal error occurred.');
      * changes them. Every other role reads them. Permission codes are not
      * enough here, because teaching roles carry broad academic_* grants.
      */
-    private function canManageGradingSystems(): bool
+    /** The School Administrator is never locked out of school academic policy. */
+    private function isSchoolAdministrator(): bool
     {
         return in_array(4, array_map('intval', $this->getUserRoleIds()), true);
+    }
+
+    /** Grading systems, bands and term weightings: grading_scales_manage. */
+    private function canManageGradingSystems(): bool
+    {
+        return $this->userHasPermission('grading_scales_manage') || $this->isSchoolAdministrator();
+    }
+
+    /** Uploading KNEC / national results and approving or rejecting them: national_results_manage. */
+    private function canManageNationalResults(): bool
+    {
+        return $this->userHasPermission('national_results_manage') || $this->isSchoolAdministrator();
+    }
+
+    /** Creating, editing and deleting assessment rubrics: assessment_rubrics_manage (others propose changes). */
+    private function canManageAssessmentRubrics(): bool
+    {
+        return $this->userHasPermission('assessment_rubrics_manage') || $this->isSchoolAdministrator();
     }
 
     private function gradingManageGuard()
@@ -4784,7 +4803,7 @@ return $this->serverError('An internal error occurred.');
      */
     public function postNationalSittingImport($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->requireAcademicWorkflowAccess(['academic_manage', 'academic_edit'])) return $guard;
+        if (!$this->canManageNationalResults()) return $this->forbidden('Only those who manage national results can upload them.');
         $data = is_array($data) ? $data : [];
         $userId = (int) ($this->user['user_id'] ?? $this->user['id'] ?? 0) ?: null;
         $dryRun = filter_var($data['dry_run'] ?? false, FILTER_VALIDATE_BOOLEAN);
@@ -5468,14 +5487,14 @@ return $this->serverError('An internal error occurred.');
     /** POST /api/academic/assessment-rubrics */
     public function postAssessmentRubrics($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->requireAcademicWorkflowAccess(['academic_manage', 'curriculum_manage', 'assessments_rubric_manage'])) return $guard;
+        if (!$this->canManageAssessmentRubrics()) return $this->forbidden('Only those who manage assessment rubrics can change them. Propose a change instead.');
         return $this->handleResponse($this->academicManager->postAssessmentRubrics(is_array($data) ? $data : []));
     }
 
     /** PUT /api/academic/assessment-rubrics/{id} */
     public function putAssessmentRubrics($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->requireAcademicWorkflowAccess(['academic_manage', 'curriculum_manage', 'assessments_rubric_manage'])) return $guard;
+        if (!$this->canManageAssessmentRubrics()) return $this->forbidden('Only those who manage assessment rubrics can change them. Propose a change instead.');
         if (!$id) return $this->badRequest('Rubric ID is required');
         return $this->handleResponse($this->academicManager->putAssessmentRubrics((int)$id, is_array($data) ? $data : []));
     }
@@ -5483,7 +5502,7 @@ return $this->serverError('An internal error occurred.');
     /** DELETE /api/academic/assessment-rubrics/{id} */
     public function deleteAssessmentRubrics($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->requireAcademicWorkflowAccess(['academic_manage', 'curriculum_manage', 'assessments_rubric_manage'])) return $guard;
+        if (!$this->canManageAssessmentRubrics()) return $this->forbidden('Only those who manage assessment rubrics can change them. Propose a change instead.');
         if (!$id) return $this->badRequest('Rubric ID is required');
         return $this->handleResponse($this->academicManager->deleteAssessmentRubrics((int)$id));
     }
@@ -5564,7 +5583,7 @@ return $this->serverError('An internal error occurred.');
     /** POST /api/academic/national-results-import - CSV upload (pending_review) */
     public function postNationalResultsImport($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->gradingManageGuard()) return $guard;
+        if (!$this->canManageNationalResults()) return $this->forbidden('Only those who manage national results can upload them.');
         $payload = is_array($data) ? $data : [];
         $payload['user_id'] = (int) $this->getUserId();
         return $this->handleResponse($this->academicManager->postNationalResultsImport($payload));
@@ -5574,13 +5593,17 @@ return $this->serverError('An internal error occurred.');
     public function getNationalResults($id = null, $data = [], $segments = [])
     {
         if ($guard = $this->requireAcademicWorkflowAccess(['academic_manage', 'academic_view', 'staff'])) return $guard;
-        return $this->handleResponse($this->academicManager->getNationalResults(array_merge($_GET, is_array($data) ? $data : [])));
+        $query = array_merge($_GET, is_array($data) ? $data : []);
+        // Uploads under review are for those who manage national results;
+        // everyone else sees the approved (official) results only.
+        if (!$this->canManageNationalResults()) $query['import_status'] = 'approved';
+        return $this->handleResponse($this->academicManager->getNationalResults($query));
     }
 
     /** POST /api/academic/national-results-review/{id} - approve or reject */
     public function postNationalResultsReview($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->gradingManageGuard()) return $guard;
+        if (!$this->canManageNationalResults()) return $this->forbidden('Only those who manage national results can approve or reject them.');
         if (!$id) return $this->badRequest('Result ID is required');
         $payload = is_array($data) ? $data : [];
         $payload['user_id'] = (int) $this->getUserId();

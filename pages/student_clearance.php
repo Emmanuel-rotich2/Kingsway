@@ -17,7 +17,7 @@
         <div class="d-flex flex-wrap justify-content-between align-items-end gap-2">
             <div>
                 <h4 class="mb-0">Student clearance</h4>
-                <small id="clrPeriod">Learners who leave are cleared before their leaving certificate is issued.</small>
+                <small id="clrPeriod">Every leaver is signed off by each department, the Deputy Headteacher and the Headteacher, then approved by the School Administrator before the leaving certificate is printed.</small>
             </div>
             <div class="d-flex gap-2 d-print-none">
                 <button type="button" class="btn btn-outline-secondary btn-sm" id="clrExportBtn"><i class="bi bi-download me-1"></i>Export CSV</button>
@@ -43,7 +43,7 @@
 
         <div class="table-responsive">
             <table class="table table-hover align-middle" id="clrTable" data-export-title="Student clearance" data-export-module="students">
-                <thead><tr><th>Learner</th><th>Left as</th><th>Class</th><th class="text-end">Fee account</th><th>Checks</th><th>Clearance</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+                <thead><tr><th>Learner</th><th>Left as</th><th>Class</th><th class="text-end" data-clr-fees>Fee account</th><th>Signatures</th><th>Clearance</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
                 <tbody><tr><td colspan="7" class="text-center text-muted py-4">Loading…</td></tr></tbody>
             </table>
         </div>
@@ -77,7 +77,8 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Close</button>
-                <button type="button" class="btn btn-primary btn-sm" id="clrCertificateBtn" disabled><i class="bi bi-award me-1"></i>Issue leaving certificate</button>
+                <button type="button" class="btn btn-outline-primary btn-sm" id="clrFormPrintBtn"><i class="bi bi-printer me-1"></i>Print clearance form</button>
+                <button type="button" class="btn btn-primary btn-sm d-none" id="clrCertificateBtn" disabled><i class="bi bi-award me-1"></i>Issue leaving certificate</button>
             </div>
         </div>
     </div>

@@ -9,6 +9,7 @@
  * - Fee status overview
  */
 ?>
+<link rel="stylesheet" href="<?= htmlspecialchars($appBase, ENT_QUOTES, 'UTF-8') ?>/css/pages/all-parents.css?v=<?= asset_version('css/pages/all-parents.css') ?>">
 
 <div>
     <!-- Page Header -->

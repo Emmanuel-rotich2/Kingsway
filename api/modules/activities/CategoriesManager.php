@@ -55,6 +55,20 @@ class CategoriesManager extends BaseAPI
             $stmt->execute($bindings);
             $categories = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+            // Extra- or core-curricular (activity_categories.curricular, added
+            // by 20261211_activity_categories_curricular.sql). Read from the
+            // table itself so the list works before and after that column exists.
+            $curricular = [];
+            try {
+                $curricular = $this->db->query('SELECT id, curricular FROM activity_categories')->fetchAll(PDO::FETCH_KEY_PAIR);
+            } catch (\Throwable $columnMissing) {
+                $curricular = [];
+            }
+            foreach ($categories as &$category) {
+                $category['curricular'] = (string) ($curricular[(int) $category['id']] ?? 'extra');
+            }
+            unset($category);
+
             return [
                 'success' => true,
                 'data' => $categories

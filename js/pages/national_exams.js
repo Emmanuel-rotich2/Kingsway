@@ -28,6 +28,14 @@ const nationalExamsController = {
 
   async init() {
     if (window.AuthContext?.ready) await window.AuthContext.ready();
+    // RBAC (the server checks the same): uploading national results is for
+    // national_results_manage (and the School Administrator); everyone else
+    // who can open the page views the results.
+    this.canUpload = Boolean(window.AuthContext?.canAct?.('national_results_manage'));
+    ['natUploadBtn', 'natTemplateBtn'].forEach((id) => {
+      const b = this.el(id);
+      if (b) b.hidden = !this.canUpload;
+    });
     this.el('natSitting').addEventListener('change', () => this.load());
     this.el('natUploadBtn').addEventListener('click', () => this.openUpload());
     this.el('natTemplateBtn').addEventListener('click', () => this.template());
@@ -144,6 +152,7 @@ const nationalExamsController = {
   },
 
   openUpload() {
+    if (!this.canUpload) { window.showNotification?.('You do not have permission to upload national results.', 'warning'); return; }
     this.state.rows = null;
     this.el('natFile').value = '';
     this.el('natPreview').innerHTML = '';
@@ -217,6 +226,7 @@ const nationalExamsController = {
   },
 
   async save() {
+    if (!this.canUpload) { window.showNotification?.('You do not have permission to upload national results.', 'warning'); return; }
     if (!this.state.rows?.length) return;
     const btn = this.el('natSaveBtn');
     btn.disabled = true;

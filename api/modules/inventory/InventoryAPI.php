@@ -100,7 +100,7 @@ class InventoryAPI extends BaseAPI
 
     /**
      * Food and uniforms have their own stores and never mix with general
-     * school inventory: food is the Cateress's (Food Store), uniforms are the
+     * school inventory: food is the Food Store Manager's (Food Store), uniforms are the
      * Uniform Store's (with the School Administrator and the Director).
      * General inventory may not create, move into, edit or delete their items.
      */
@@ -122,10 +122,10 @@ class InventoryAPI extends BaseAPI
             }
         }
         if (in_array('food', $stores, true)) {
-            return formatResponse(false, null, 'Food is managed in the Food Store by the Cateress, not in general inventory.', 409);
+            return formatResponse(false, null, 'Food is managed in the Food Store by the Food Store Manager, not in general inventory.', 409);
         }
         if (in_array('uniform', $stores, true)) {
-            return formatResponse(false, null, 'Uniforms are managed in the Uniform Store, not in general inventory.', 409);
+            return formatResponse(false, null, 'Uniforms are managed by the Uniforms & Merchandise Shop, not in general inventory.', 409);
         }
         return null;
     }
