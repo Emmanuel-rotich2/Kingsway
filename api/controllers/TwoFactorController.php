@@ -361,12 +361,18 @@ class TwoFactorController extends BaseController
         $targetUserId = (int) $challenge['user_id'];
         $method = (string) $challenge['method'];
         $requestedMethod = trim((string) ($data['method'] ?? ''));
-        if ($requestedMethod !== '') {
+        // Household sign-in: SMS to the phone that was typed is always offered.
+        $destinationPhone = trim((string) ($challenge['destination_phone'] ?? ''));
+        $householdSms = $destinationPhone !== '' && $requestedMethod === 'sms';
+        if ($requestedMethod !== '' && !$householdSms) {
             if (!in_array($requestedMethod, $this->tfa->getAvailableLoginMethods($targetUserId), true)) {
                 return $this->forbidden('That verification method is not enrolled or available for this account.');
             }
             if (!$this->tfa->setChallengeMethod($challengeToken, $targetUserId, $requestedMethod)) return $this->badRequest('That 2FA method is not enrolled');
             $method = $requestedMethod;
+        } elseif ($householdSms) {
+            $this->tfa->recordChallengeMethod($challengeToken, $targetUserId, 'sms');
+            $method = 'sms';
         }
         if ($method === 'whatsapp' && !\App\API\Services\whatsapp\WhatsAppGateway::isEnabled()) {
             return $this->badRequest('WhatsApp verification is paused. Choose an enrolled email or SMS method instead.');
@@ -391,6 +397,9 @@ class TwoFactorController extends BaseController
         }
 
         $contact = $this->tfa->getUserContact($targetUserId);
+        if ($destinationPhone !== '' && in_array($method, ['sms', 'whatsapp'], true)) {
+            $contact['phone_1'] = $destinationPhone;
+        }
 
         if ((int) $challenge['attempts'] >= TwoFactorService::CHALLENGE_MAX_ATTEMPTS) {
             return $this->forbidden('Too many 2FA attempts. Sign in again to start a fresh verification session.');
@@ -426,7 +435,9 @@ class TwoFactorController extends BaseController
 
         // Tell the caller where the code landed. The verification screen shows
         // it so the user can confirm the code went to the address they expect.
-        $destination = ($this->tfa->getMethodContactHints($targetUserId))[$method] ?? null;
+        $destination = ($destinationPhone !== '' && in_array($method, ['sms', 'whatsapp'], true))
+            ? $this->tfa->maskPhone($destinationPhone)
+            : (($this->tfa->getMethodContactHints($targetUserId))[$method] ?? null);
         $sentTo = $destination ? " to {$destination}" : '';
 
         return $this->success([
@@ -468,6 +479,10 @@ class TwoFactorController extends BaseController
         }
 
         $available = $this->tfa->getAvailableLoginMethods($targetUserId);
+        // Household sign-in sent the code by SMS to the phone that was typed.
+        if (trim((string) ($challenge['destination_phone'] ?? '')) !== '' && !in_array('sms', $available, true)) {
+            $available[] = 'sms';
+        }
         if ($requested !== '' && !in_array($requested, $available, true)) {
             // The browser may still be pointing at a channel the account no
             // longer offers. That must not fail the sign-in, so the request

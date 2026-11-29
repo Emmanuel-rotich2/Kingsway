@@ -1841,8 +1841,7 @@ class UsersAPI extends BaseAPI
         $failureDayColumn = $this->hasDailyFailureColumn()
             ? 'u.failed_login_date'
             : 'DATE(u.updated_at)';
-        $stmt = $this->db->prepare(
-            'SELECT
+        $lookupSelect = 'SELECT
                 u.id,
                 u.username,
                 p.email,
@@ -1869,12 +1868,42 @@ class UsersAPI extends BaseAPI
                     ELSE 0
                 END AS is_locked
              FROM users u
-             LEFT JOIN ' . ReadReplicaService::masterRef('persons') . ' p ON p.id = u.person_id
+             LEFT JOIN ' . ReadReplicaService::masterRef('persons') . ' p ON p.id = u.person_id';
+        $stmt = $this->db->prepare(
+            $lookupSelect . '
              WHERE u.username = ? OR LOWER(p.email) = LOWER(?)' . $phoneIn . '
              ORDER BY u.id ASC'
         );
         $stmt->execute($lookupParams);
         $matches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Households sign in as one account: any phone of any parent of the
+        // household opens the household's portal account, and the sign-in code
+        // goes to the phone that was typed. A number that is a staff member's
+        // own sign-in keeps signing in to the staff account.
+        $householdPhone = null;
+        if ($phoneVariants && !str_contains($username, '@') && !$this->anyStaffAccount($matches)) {
+            try {
+                $household = (new \App\API\Services\HouseholdService($this->db))->portalAccountForPhone($username);
+            } catch (\Throwable $householdError) {
+                // households not installed yet: sign in as before
+                $household = null;
+            }
+            if (($household['error'] ?? '') === 'ambiguous') {
+                $this->recordAuthenticationAttempt($username, null, 'failed', 'ambiguous_identifier');
+                return ['success' => false, 'error' => 'This number is on record for more than one family. Contact the school office to correct your family details.'];
+            }
+            if (($household['error'] ?? '') === 'not_enabled') {
+                $this->recordAuthenticationAttempt($username, null, 'failed', 'household_portal_not_enabled');
+                return ['success' => false, 'error' => 'Parent portal access is not set up for your family yet. Contact the school office.'];
+            }
+            if (!empty($household['user_id'])) {
+                $stmt = $this->db->prepare($lookupSelect . ' WHERE u.id = ?');
+                $stmt->execute([(int) $household['user_id']]);
+                $matches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                $householdPhone = $household['phone'];
+            }
+        }
         if (count($matches) > 1) {
             $this->recordAuthenticationAttempt($username, null, 'failed', 'ambiguous_identifier');
             return ['success' => false, 'error' => 'This login identifier matches more than one account. Contact the school office to resolve your account details.'];
@@ -2059,10 +2088,25 @@ class UsersAPI extends BaseAPI
                     'data_scope' => $user['data_scope'] ?? 'live',
                     'test_access_expires_at' => $user['test_access_expires_at'] ?? null,
                     'roles' => $roles['data'] ?? [],
-                    'permissions' => $permissionCodes  // In response body, NOT in token
+                    'permissions' => $permissionCodes,  // In response body, NOT in token
+                    // household sign-in: the phone that was typed receives the code
+                    'household_login_phone' => $householdPhone,
                 ]
             ]
         ];
+    }
+
+    /** True when one of the matched accounts holds a school (non-parent) role. */
+    private function anyStaffAccount(array $matches): bool
+    {
+        foreach ($matches as $m) {
+            $stmt = $this->db->prepare('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id <> ? LIMIT 1');
+            $stmt->execute([(int) $m['id'], \App\API\Services\HouseholdService::PARENT_ROLE_ID]);
+            if ($stmt->fetchColumn() !== false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

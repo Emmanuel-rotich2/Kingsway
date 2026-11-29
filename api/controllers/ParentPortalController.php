@@ -402,6 +402,78 @@ class ParentPortalController extends BaseController
         return $this->handleApiResponse($this->parent->getStudentActivities((int)$id));
     }
 
+    // ============================================================
+    // HOUSEHOLD (one family, one account)
+    // ============================================================
+
+    private function household(): \App\API\Services\HouseholdService
+    {
+        return new \App\API\Services\HouseholdService(\App\Database\Database::getInstance()->getConnection());
+    }
+
+    private function householdRun(callable $fn, string $msg = 'Done')
+    {
+        $auth = $_SERVER['auth_user'] ?? [];
+        if (empty($auth['parent_id'])) return $this->unauthorized('Sign in to the parent portal');
+        try {
+            return $this->success($fn($auth), $msg);
+        } catch (\RuntimeException $e) {
+            $c = (int) $e->getCode();
+            if ($c === 404) return $this->notFound($e->getMessage());
+            if ($c === 403) return $this->forbidden($e->getMessage());
+            if ($c === 409) return $this->respond(null, $e->getMessage(), 409, false);
+            return $this->badRequest($e->getMessage());
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[ParentPortalController] household: ' . $e->getMessage());
+            return $this->serverError('Your family details could not be loaded.');
+        }
+    }
+
+    /** GET /api/parent-portal/who-am-i — "Who is signing in?" */
+    public function getWhoAmI($id = null, $data = [], $segments = [])
+    {
+        return $this->householdRun(fn (array $a) => $this->household()->signInChoice(
+            (int) ($_SERVER['auth_session_id'] ?? 0),
+            (int) ($a['user_id'] ?? $a['id'] ?? 0),
+            (int) ($a['token_parent_id'] ?? $a['parent_id'])
+        ));
+    }
+
+    /** POST /api/parent-portal/sign-in-as {parent_id} */
+    public function postSignInAs($id = null, $data = [], $segments = [])
+    {
+        return $this->householdRun(fn (array $a) => $this->household()->chooseActingParent(
+            (int) ($_SERVER['auth_session_id'] ?? 0),
+            (int) ($a['user_id'] ?? $a['id'] ?? 0),
+            (int) ($a['token_parent_id'] ?? $a['parent_id']),
+            (int) ($data['parent_id'] ?? 0)
+        ), 'Welcome');
+    }
+
+    /** GET /api/parent-portal/household — family, parents (masked phones), children, phone requests */
+    public function getHousehold($id = null, $data = [], $segments = [])
+    {
+        return $this->householdRun(fn (array $a) => $this->household()->forParent((int) $a['parent_id']));
+    }
+
+    /** POST /api/parent-portal/phone-change-request {parent_id?, phone, reason?} */
+    public function postPhoneChangeRequest($id = null, $data = [], $segments = [])
+    {
+        return $this->householdRun(fn (array $a) => $this->household()->requestPhoneChange(
+            (int) $a['parent_id'],
+            (int) ($data['parent_id'] ?? 0),
+            (string) ($data['phone'] ?? ''),
+            (string) ($data['reason'] ?? ''),
+            (int) ($a['user_id'] ?? $a['id'] ?? 0)
+        ), 'Sent to the school');
+    }
+
+    /** POST /api/parent-portal/{id}/cancel-phone-change */
+    public function postCancelPhoneChange($id = null, $data = [], $segments = [])
+    {
+        return $this->householdRun(fn (array $a) => $this->household()->cancelPhoneChange((int) $id, (int) $a['parent_id']), 'Request withdrawn');
+    }
+
     /** GET /api/parent-portal/updates */
     public function getUpdates($id = null, $data = [], $segments = [])
     {

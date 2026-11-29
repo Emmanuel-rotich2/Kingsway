@@ -364,7 +364,31 @@ class AuthAPI extends BaseAPI
                 }
 
                 $availableMethods = $tfa->getAvailableLoginMethods($userId);
+                $methodHints = $tfa->getMethodContactHints($userId);
+                // Household sign-in: the code goes by SMS to the phone that
+                // was typed (any parent of the household), not to the account
+                // holder's own number.
+                $householdPhone = (string) ($userData['household_login_phone'] ?? '');
+                if ($householdPhone !== '' && !in_array($requiredMethod, ['totp', 'passkey'], true)) {
+                    $requiredMethod = 'sms';
+                    if (!in_array('sms', $availableMethods, true)) {
+                        $availableMethods[] = 'sms';
+                    }
+                    $methodHints['sms'] = $tfa->maskPhone($householdPhone);
+                }
                 $challengeToken = $tfa->createLoginChallenge($userId, $requiredMethod);
+                if ($householdPhone !== '') {
+                    $tfa->setChallengeDestination($challengeToken, $userId, $householdPhone);
+                }
+                // Household account: remember what was typed (phone or email)
+                // so the session knows which parent is signing in.
+                if ($this->isHouseholdAccount($userId)) {
+                    $tfa->setChallengeIdentifier(
+                        $challengeToken,
+                        $userId,
+                        $householdPhone !== '' ? $householdPhone : trim((string) ($data['username'] ?? ''))
+                    );
+                }
                 return [
                     'success' => true,
                     'status' => 'success',
@@ -377,7 +401,7 @@ class AuthAPI extends BaseAPI
                             // Where each code would be delivered, masked. The
                             // verification screen shows it so the user can see
                             // the code went to the address they expect.
-                            'method_hints' => $tfa->getMethodContactHints($userId),
+                            'method_hints' => $methodHints,
                             // Recovery codes are offered as a way to finish the
                             // sign-in only when the account still holds unused
                             // ones.
@@ -499,6 +523,11 @@ class AuthAPI extends BaseAPI
                     (int) $userData['id'],
                     $token
                 );
+                $this->recordHouseholdSignIn(
+                    $result,
+                    (int) $userData['id'],
+                    (string) (($userData['household_login_phone'] ?? '') ?: ($data['username'] ?? ''))
+                );
                 unset($result['data']['refresh_token']);
                 return $result;
             } catch (\Throwable $error) {
@@ -548,6 +577,7 @@ class AuthAPI extends BaseAPI
         $challengeToken = trim((string) ($data['challenge_token'] ?? ''));
         if ($challengeToken === '') return ['status' => 'error', 'message' => 'A valid 2FA challenge is required', 'data' => null];
         $tfa = new \App\API\Services\TwoFactorService();
+        $loginIdentifier = $tfa->challengeLoginIdentifier($challengeToken, $userId);
         if (!$tfa->consumeLoginChallenge($challengeToken, $userId)) {
             return ['status' => 'error', 'message' => 'The 2FA challenge is invalid or expired', 'data' => null];
         }
@@ -619,6 +649,7 @@ class AuthAPI extends BaseAPI
             );
 
             $result = $this->attachTrackedSession($loginData, $userId, $token);
+            $this->recordHouseholdSignIn($result, $userId, $loginIdentifier);
             unset($result['data']['refresh_token']);
             return $result;
         } catch (\Throwable $error) {
@@ -1242,6 +1273,33 @@ class AuthAPI extends BaseAPI
      * ParentPortalManager::getParentByUserId(). Returns null for staff-only
      * accounts so the parent_id claim is only ever set for real parents.
      */
+    private function isHouseholdAccount(int $userId): bool
+    {
+        try {
+            return (new \App\API\Services\HouseholdService($this->db))->isHouseholdAccount($userId);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** Household account: record who signed in (or that they still have to choose). */
+    private function recordHouseholdSignIn(array $result, int $userId, string $identifier): void
+    {
+        $sessionId = (int) ($result['data']['session_id'] ?? 0);
+        $parentId = (int) ($this->parentIdForUser($userId) ?? 0);
+        if ($sessionId <= 0 || $parentId <= 0 || !$this->isHouseholdAccount($userId)) {
+            return;
+        }
+        $refreshTokenId = null;
+        $refreshToken = (string) ($result['data']['refresh_token'] ?? '');
+        if ($refreshToken !== '') {
+            $stmt = $this->db->prepare('SELECT id FROM refresh_tokens WHERE token = ? AND user_id = ? LIMIT 1');
+            $stmt->execute([$refreshToken, $userId]);
+            $refreshTokenId = (int) ($stmt->fetchColumn() ?: 0) ?: null;
+        }
+        (new \App\API\Services\HouseholdService($this->db))->recordSignIn($sessionId, $userId, $parentId, $identifier, $refreshTokenId);
+    }
+
     private function parentIdForUser(int $userId): ?int
     {
         if ($userId < 1) {
@@ -1488,6 +1546,13 @@ class AuthAPI extends BaseAPI
                 $newToken,
                 $result
             );
+            if (!empty($result['id']) && $this->isHouseholdAccount((int) $userData['id'])) {
+                (new \App\API\Services\HouseholdService($this->db))->carryOverSession(
+                    (int) $result['id'],
+                    (int) ($refreshResult['data']['session_id'] ?? 0),
+                    (int) $userData['id']
+                );
+            }
             unset($refreshResult['data']['refresh_token']);
             return $refreshResult;
         } catch (\Exception $e) {
@@ -1740,6 +1805,20 @@ class AuthAPI extends BaseAPI
         $suspension = \App\API\Services\StaffSuspensionService::activeForUser($this->db, $userId);
         if ($suspension) {
             return \App\API\Services\StaffSuspensionService::message($suspension);
+        }
+        // A household whose portal access the school has turned off. Only a
+        // parent-only account is stopped; a staff member who also holds a
+        // household account keeps the staff workspace.
+        try {
+            if ((new \App\API\Services\HouseholdService($this->db))->portalTurnedOff($userId)) {
+                $staff = $this->db->prepare('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id <> ? LIMIT 1');
+                $staff->execute([$userId, self::PARENT_ROLE_ID]);
+                if ($staff->fetchColumn() === false) {
+                    return 'Parent portal access is turned off for your family. Contact the school office.';
+                }
+            }
+        } catch (\Throwable $e) {
+            // households not installed yet: no household gate
         }
         return null;
     }
