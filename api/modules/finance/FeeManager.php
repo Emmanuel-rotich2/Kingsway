@@ -531,11 +531,15 @@ class FeeManager
             // enrolled learners, not fee amount multiplied by a duplicated
             // row-level student count.
             $billingSql = "
-                SELECT COUNT(DISTINCT COALESCE(bsae.student_id, -sfo.student_academic_enrollment_id)) AS billed_students,
+                SELECT COUNT(DISTINCT bsae.student_id) AS billed_students,
                        COALESCE(SUM(sfo.amount_due), 0) AS billed_amount
                 FROM " . ReadReplicaService::qualifiedRef("student_fee_obligations") . " sfo
-                LEFT JOIN " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " bsae
+                -- Only learners on the year's roll: a bill whose enrolment was
+                -- removed (or a transferred / withdrawn learner) is not a
+                -- learner of the year and was counted as one (420 for 419).
+                JOIN " . ReadReplicaService::qualifiedRef("student_academic_enrollments") . " bsae
                   ON bsae.id = sfo.student_academic_enrollment_id
+                 AND bsae.enrollment_status IN ('active', 'completed', 'graduated')
                 JOIN " . ReadReplicaService::qualifiedRef("academic_year_fee_schedules") . " ayfs
                   ON ayfs.id = sfo.academic_year_fee_schedule_id
                 JOIN " . ReadReplicaService::qualifiedRef("academic_years") . " ay ON ay.id = ayfs.academic_year_id

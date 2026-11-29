@@ -64,8 +64,12 @@ class FeeStructureAdminController {
         await controller.loadReferencesComposed();
         await controller.loadDropdowns();
         await Promise.all([controller.loadFeeStructures(), controller.loadPendingApprovals()]);
+        // the learner counts and billed amounts behind "Expected revenue"
+        if (controller.rb) await controller.loadRevenueBreakdown();
       },
-    }, ["academic", "finance"]);
+      // a learner admitted, removed or transferred changes the counts and
+      // the billed totals: listen for learner changes as well as fees
+    }, ["academic", "finance", "students", "payments"]);
   }
 
   async loadReferencesComposed() {

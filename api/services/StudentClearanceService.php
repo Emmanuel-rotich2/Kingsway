@@ -16,11 +16,22 @@ use PDO;
  *     completed transfer): they receive a TRANSFER LETTER addressed to the
  *     receiving head teacher, and are then released on NEMIS.
  *
- * Checks (student_clearances.clearance_type): finance, library, uniform,
- * property (mandatory) and academic (records; not mandatory). Each is
- * pending, cleared or blocked, with a note and who checked it. A transfer's
- * checks are the rows of its request (transfer_request_id = the transition);
- * everyone else's carry transfer_request_id NULL.
+ * The clearance FORM (student_clearances.clearance_type, one line per
+ * signatory, each pending / cleared / blocked with a note, who signed and
+ * when). It is signed in this order:
+ *   1. departments, in any order: Inventory (school property), Food Store,
+ *      Library, Talent Development, Boarding (boarders only), Finance;
+ *   2. the Deputy Headteacher, once every department has cleared;
+ *   3. the Headteacher, once the Deputy has cleared;
+ *   4. the School Administrator / Director: the FINAL approval, once
+ *      everything else is cleared. Only then is the exit document printed.
+ * Each line is signed by its own department (permission
+ * clearance_sign_<line>); the School Administrator may sign any line on a
+ * department's behalf, with a note. A transfer's form is the rows of its
+ * request (transfer_request_id = the transition); everyone else's carry
+ * transfer_request_id NULL. (uniform / academic rows are from the old
+ * five-check form and are no longer part of it: the uniform shop is outside
+ * the school.)
  *
  * Finance follows the learner's fee account for the year they leave from:
  * nothing owed and no overpayment clears it; a balance stays pending until it
@@ -30,12 +41,34 @@ use PDO;
 class StudentClearanceService
 {
     public const CHECKS = [
-        'finance' => ['label' => 'Finance', 'mandatory' => true],
-        'library' => ['label' => 'Library', 'mandatory' => true],
-        'uniform' => ['label' => 'Uniform', 'mandatory' => true],
-        'property' => ['label' => 'School property', 'mandatory' => true],
-        'academic' => ['label' => 'Academic records', 'mandatory' => false],
+        'property' => ['label' => 'Inventory (school property)', 'signatory' => 'Inventory Manager', 'stage' => 1, 'roles' => [74], 'mandatory' => true],
+        'kitchen' => ['label' => 'Food Store', 'signatory' => 'Food Store Manager', 'stage' => 1, 'roles' => [71], 'mandatory' => true],
+        'library' => ['label' => 'Library', 'signatory' => 'Librarian', 'stage' => 1, 'roles' => [72], 'mandatory' => true],
+        'talent' => ['label' => 'Talent Development', 'signatory' => 'Talent Development', 'stage' => 1, 'roles' => [21], 'mandatory' => true],
+        'boarding' => ['label' => 'Boarding', 'signatory' => 'Boarding Master', 'stage' => 1, 'roles' => [18], 'mandatory' => true, 'boarders_only' => true],
+        'finance' => ['label' => 'Finance', 'signatory' => 'Accountant', 'stage' => 1, 'roles' => [10], 'mandatory' => true],
+        'deputy' => ['label' => 'Deputy Headteacher', 'signatory' => 'Deputy Headteacher', 'stage' => 2, 'roles' => [6, 63], 'mandatory' => true],
+        'headteacher' => ['label' => 'Headteacher', 'signatory' => 'Headteacher', 'stage' => 3, 'roles' => [5], 'mandatory' => true],
+        'final' => ['label' => 'Final approval', 'signatory' => 'School Administrator / Director', 'stage' => 4, 'roles' => [4, 3], 'mandatory' => true],
     ];
+    /** Roles that may sign any line on a department's behalf. */
+    public const OVERRIDE_ROLES = [4];
+    public const STAGE_LABELS = [1 => 'Departments', 2 => 'Deputy Headteacher', 3 => 'Headteacher', 4 => 'Final approval'];
+
+    /** The lines a user may sign: by permission clearance_sign_<line>, or by role. */
+    public static function signableFor(array $roleIds, array $permissions): array
+    {
+        $roleIds = array_map('intval', $roleIds);
+        $override = (bool) array_intersect($roleIds, self::OVERRIDE_ROLES);
+        $out = [];
+        foreach (self::CHECKS as $type => $def) {
+            if ($override || in_array('clearance_sign_' . $type, $permissions, true) || array_intersect($roleIds, $def['roles'])) {
+                $out[] = $type;
+            }
+        }
+        return $out;
+    }
+
     public const OUTCOMES = ['graduating', 'graduated', 'transferring', 'transferred', 'withdrawn'];
     private const LEFT = "('graduated','transferred','withdrawn')";
 
@@ -130,6 +163,12 @@ class StudentClearanceService
         }
         $balances = $this->balances($ids, $yearId);
         $checks = $this->checks($ids);
+        $boarders = $this->boarders($ids);
+        $checklists = new ClearanceChecklistService($this->db);
+        $rawEntries = $checklists->entriesFor($ids, $yearId);
+        $signers = $this->signerNames($checks, $checklists->checkerIds($rawEntries));
+        $entries = $checklists->entriesFor($ids, $yearId, $signers);
+        $charges = (new ClearanceChargeService($this->db))->chargesFor($ids, $yearId);
         $documents = [];
         foreach ($this->rows(
             "SELECT student_id, document_type, serial_no, issued_at, print_count FROM learner_exit_documents
@@ -146,7 +185,7 @@ class StudentClearanceService
             $adm = (string) ($people[$sid]['admission_no'] ?? '');
             if ($search !== '' && !str_contains(mb_strtolower($name . ' ' . $adm), $search)) continue;
             $key = isset($r['transfer']) ? (int) $r['transfer']['id'] : 0;
-            $out[] = $this->learnerRow($r, $name, $adm, $balances[$sid] ?? 0.0, $checks[$sid][$key] ?? [], $year, $documents[$sid] ?? []);
+            $out[] = $this->learnerRow($r, $name, $adm, $balances[$sid] ?? 0.0, $checks[$sid][$key] ?? [], $year, $documents[$sid] ?? [], isset($boarders[$sid]), $signers, $charges[$sid] ?? [], $entries[$sid] ?? []);
         }
         $state = (string) ($filters['state'] ?? '');
         if ($state !== '') {
@@ -160,7 +199,35 @@ class StudentClearanceService
     public function learner(int $studentId, int $yearId): array
     {
         foreach ($this->leavers($yearId)['learners'] as $l) {
-            if ($l['student_id'] === $studentId) return $l;
+            if ($l['student_id'] === $studentId) {
+                $l['library'] = (new ClearanceChargeService($this->db))->libraryOutstanding($studentId, $yearId);
+                $openCases = (new ClearanceChecklistService($this->db))->openDisciplineCases($studentId);
+                $money = number_format(abs((float) $l['balance']), 2);
+                foreach ($l['checks'] as &$c) {
+                    if ($c['type'] === 'finance') {
+                        $c['auto'] = [
+                            ['label' => 'No fee arrears (the learner owes the school nothing)', 'ok' => $l['balance'] < 0.01,
+                             'detail' => $l['balance'] >= 0.01 ? "Owes KES {$money}, including any lost or damaged items charged at clearance" : 'Nothing owed'],
+                            ['label' => 'The school owes the learner nothing (overpayment refunded or transferred)', 'ok' => $l['balance'] > -0.01,
+                             'detail' => $l['balance'] <= -0.01 ? "Overpaid KES {$money}: refund or transfer it" : 'Nothing to refund'],
+                        ];
+                    } elseif ($c['type'] === 'library') {
+                        $c['auto'] = [[
+                            'label' => 'Library records: every book returned, every fine paid or charged',
+                            'ok' => (int) $l['library']['unsettled'] === 0,
+                            'detail' => (int) $l['library']['unsettled'] === 0 ? 'Nothing outstanding' : $l['library']['unsettled'] . ' outstanding',
+                        ]];
+                    } elseif ($c['type'] === 'deputy') {
+                        $c['auto'] = [[
+                            'label' => 'No open discipline cases',
+                            'ok' => $openCases === 0,
+                            'detail' => $openCases === 0 ? 'None open' : "{$openCases} case(s) still open: resolve or close them",
+                        ]];
+                    }
+                }
+                unset($c);
+                return $l;
+            }
         }
         throw new InvalidArgumentException('This learner is not leaving in the selected year.', 404);
     }
@@ -182,19 +249,21 @@ class StudentClearanceService
         $this->db->beginTransaction();
         try {
             foreach (array_keys(self::CHECKS) as $type) {
+                if (!empty(self::CHECKS[$type]['boarders_only']) && empty($learner['is_boarder'])) continue;
                 if ($type === 'finance') {
-                    [$status, $amount, $note] = $this->financeCheck($learner['balance']);
+                    // The accountant signs finance like every other line; the
+                    // form shows the fee position. A cleared line is reopened
+                    // if the account no longer balances.
+                    [$settled, $amount, $note] = $this->financeCheck($learner['balance']);
                     if (isset($existing[$type])) {
-                        // keep a manual decision on an account that no longer owes
-                        if ($existing[$type]['status'] !== 'cleared' || $status !== 'cleared') {
-                            $this->db->prepare(
-                                "UPDATE student_clearances SET status = ?, amount_outstanding = ?, notes = ?, checked_by = ?, checked_at = ?
-                                 WHERE id = ?"
-                            )->execute([$status, $amount, $note, $status === 'cleared' ? $userId : null, $status === 'cleared' ? date('Y-m-d H:i:s') : null, $existing[$type]['id']]);
-                        }
+                        $this->db->prepare(
+                            $existing[$type]['status'] === 'cleared' && $settled !== 'cleared'
+                                ? "UPDATE student_clearances SET status = 'pending', amount_outstanding = ?, notes = ?, checked_by = NULL, checked_at = NULL, signed_as = NULL WHERE id = ?"
+                                : "UPDATE student_clearances SET amount_outstanding = ?, notes = IF(status = 'pending', ?, notes) WHERE id = ?"
+                        )->execute([$amount, $note, $existing[$type]['id']]);
                         continue;
                     }
-                    $insert->execute([$studentId, $requestId, $type, $status, $amount, $note, $status === 'cleared' ? $userId : null, $status === 'cleared' ? date('Y-m-d H:i:s') : null]);
+                    $insert->execute([$studentId, $requestId, $type, 'pending', $amount, $note, null, null]);
                     continue;
                 }
                 if (!isset($existing[$type])) {
@@ -206,11 +275,12 @@ class StudentClearanceService
             if ($this->db->inTransaction()) $this->db->rollBack();
             throw $e;
         }
+        (new ClearanceChecklistService($this->db))->ensure($learner, $yearId);
         return $this->learner($studentId, $yearId);
     }
 
     /** Record one department's decision: cleared, blocked (with a reason) or pending. */
-    public function decide(int $studentId, int $yearId, string $type, string $status, ?string $note, ?int $userId): array
+    public function decide(int $studentId, int $yearId, string $type, string $status, ?string $note, ?int $userId, ?string $signedAs = null): array
     {
         if (!isset(self::CHECKS[$type])) throw new InvalidArgumentException('Unknown clearance check.', 422);
         if (!in_array($status, ['pending', 'cleared', 'blocked'], true)) throw new InvalidArgumentException('Unknown clearance status.', 422);
@@ -219,6 +289,32 @@ class StudentClearanceService
             throw new InvalidArgumentException('Give the reason the learner cannot be cleared.', 422);
         }
         $learner = $this->learner($studentId, $yearId);
+        $line = null;
+        foreach ($learner['checks'] as $c) if ($c['type'] === $type) $line = $c;
+        if ($line === null || !$line['required']) {
+            throw new InvalidArgumentException('This line is not part of this learner\'s clearance.', 422);
+        }
+        if ($status === 'cleared' && !empty($line['waiting_for'])) {
+            throw new InvalidArgumentException(self::CHECKS[$type]['label'] . ' signs after ' . $line['waiting_for'] . '.', 422);
+        }
+        if ($learner['document'] !== null && $status !== 'cleared') {
+            throw new InvalidArgumentException('The ' . strtolower($learner['document_label']) . ' has been issued; the clearance can no longer be reopened.', 422);
+        }
+        if ($status === 'cleared' && $line['checklist_open'] > 0) {
+            $open = array_map(static fn ($e) => $e['label'], array_filter($line['checklist'], static fn ($e) => $e['outcome'] === 'pending'));
+            throw new InvalidArgumentException('Check every item first. Not yet checked: ' . implode('; ', $open) . '.', 422);
+        }
+        if ($status === 'cleared' && $type !== 'finance') {
+            foreach ($line['auto'] as $a) {
+                if (!$a['ok']) throw new InvalidArgumentException($a['label'] . ': ' . $a['detail'] . '.', 422);
+            }
+        }
+        if ($type === 'finance' && $status === 'cleared') {
+            $since = (new ClearanceChargeService($this->db))->secondsSinceLastChange($studentId, $yearId);
+            if ($since !== null && $since < ClearanceChargeService::SETTLE_SECONDS) {
+                throw new InvalidArgumentException('A clearance charge changed moments ago and the fee balance is still updating. Try again in ' . max(1, (int) ceil((ClearanceChargeService::SETTLE_SECONDS - $since) / 60)) . ' minute(s).', 422);
+            }
+        }
         if ($type === 'finance' && $status === 'cleared' && abs((float) $learner['balance']) >= 0.01 && ($note === null || $note === '')) {
             throw new InvalidArgumentException('The fee account is not settled. Record how it was settled (paid, refunded, transferred, written off) to clear finance.', 422);
         }
@@ -227,30 +323,66 @@ class StudentClearanceService
             $this->start($studentId, $yearId, $userId);
         }
         $this->db->prepare(
-            "UPDATE student_clearances SET status = ?, notes = ?, checked_by = ?, checked_at = NOW()
+            "UPDATE student_clearances SET status = ?, notes = ?, checked_by = ?, checked_at = NOW(), signed_as = ?
              WHERE student_id = ? AND clearance_type = ? AND " . ($key > 0 ? 'transfer_request_id = ?' : 'transfer_request_id IS NULL')
-        )->execute(array_merge([$status, $note, $userId, $studentId, $type], $key > 0 ? [$key] : []));
+        )->execute(array_merge([$status, $note, $status === 'pending' ? null : $userId, $status === 'pending' ? null : ($signedAs !== null ? mb_substr($signedAs, 0, 120) : null), $studentId, $type], $key > 0 ? [$key] : []));
+        if ($status !== 'cleared') {
+            // a later signature rests on this one: a block or reopening sends
+            // the lines after it back to pending
+            $later = array_keys(array_filter(self::CHECKS, static fn ($d) => $d['stage'] > self::CHECKS[$type]['stage']));
+            if ($later) {
+                $this->db->prepare(
+                    "UPDATE student_clearances SET status = 'pending', checked_by = NULL, checked_at = NULL, signed_as = NULL,
+                            notes = CONCAT('Reopened: ', ?, ' changed')
+                      WHERE student_id = ? AND status = 'cleared' AND clearance_type IN (" . implode(',', array_fill(0, count($later), '?')) . ")
+                        AND " . ($key > 0 ? 'transfer_request_id = ?' : 'transfer_request_id IS NULL')
+                )->execute(array_merge([self::CHECKS[$type]['label'], $studentId], $later, $key > 0 ? [$key] : []));
+            }
+        }
         return $this->learner($studentId, $yearId);
     }
 
-    private function learnerRow(array $r, string $name, string $adm, float $balance, array $checks, array $year, array $documents): array
+    private function learnerRow(array $r, string $name, string $adm, float $balance, array $checks, array $year, array $documents, bool $boarder = false, array $signers = [], array $charges = [], array $entries = []): array
     {
         $items = [];
         $mandatoryOpen = 0;
         $blocked = 0;
+        // A stage opens when every required line of the earlier stages is cleared.
+        $stageOpen = [];
+        foreach (self::CHECKS as $type => $def) {
+            $required = $def['mandatory'] && (empty($def['boarders_only']) || $boarder);
+            if (!$required) continue;
+            if (($checks[$type]['status'] ?? '') !== 'cleared') $stageOpen[$def['stage']] = ($stageOpen[$def['stage']] ?? 0) + 1;
+        }
         foreach (self::CHECKS as $type => $def) {
             $c = $checks[$type] ?? null;
-            $status = $c['status'] ?? 'not_started';
-            if ($def['mandatory'] && $status !== 'cleared') $mandatoryOpen++;
+            $required = $def['mandatory'] && (empty($def['boarders_only']) || $boarder);
+            $status = $required ? ($c['status'] ?? 'not_started') : 'not_required';
+            if ($required && $status !== 'cleared') $mandatoryOpen++;
             if ($status === 'blocked') $blocked++;
+            $waiting = null;
+            foreach ($stageOpen as $stage => $open) {
+                if ($stage < $def['stage'] && $open > 0) { $waiting = self::STAGE_LABELS[$stage]; break; }
+            }
             $items[] = [
                 'type' => $type,
                 'label' => $def['label'],
+                'signatory' => $def['signatory'],
+                'stage' => $def['stage'],
                 'mandatory' => $def['mandatory'],
+                'required' => $required,
                 'status' => $status,
                 'note' => $c['notes'] ?? null,
                 'amount' => isset($c['amount_outstanding']) ? (float) $c['amount_outstanding'] : null,
                 'checked_at' => $c['checked_at'] ?? null,
+                'signed_by' => !empty($c['checked_by']) ? ($signers[(int) $c['checked_by']] ?? null) : null,
+                'signed_as' => $c['signed_as'] ?? null,
+                'waiting_for' => $status === 'cleared' ? null : $waiting,
+                'checklist' => $entries[$type] ?? [],
+                'checklist_open' => count(array_filter($entries[$type] ?? [], static fn ($e) => $e['outcome'] === 'pending')),
+                'auto' => [],
+                'charges' => $charges[$type] ?? [],
+                'charged_total' => round(array_sum(array_map(static fn ($x) => $x['status'] === 'charged' ? $x['amount'] : 0, $charges[$type] ?? [])), 2),
             ];
         }
         $started = (bool) $checks;
@@ -271,6 +403,7 @@ class StudentClearanceService
         $money = number_format(abs($balance), 2);
         return [
             'student_id' => (int) $r['student_id'],
+            'is_boarder' => $boarder,
             'enrollment_id' => (int) $r['enrollment_id'],
             'name' => $name !== '' ? $name : 'Learner ' . (int) $r['student_id'],
             'admission_no' => $adm,
@@ -337,13 +470,50 @@ class StudentClearanceService
         if (!$ids) return [];
         $out = [];
         foreach ($this->rows(
-            "SELECT id, student_id, transfer_request_id, clearance_type, status, amount_outstanding, notes, checked_at
+            "SELECT id, student_id, transfer_request_id, clearance_type, status, amount_outstanding, notes, checked_at, checked_by, signed_as
              FROM student_clearances
              WHERE student_id IN (" . implode(',', $ids) . ")
              ORDER BY id"
         ) as $c) {
             $out[(int) $c['student_id']][(int) ($c['transfer_request_id'] ?? 0)][$c['clearance_type']] = $c;
         }
+        return $out;
+    }
+
+    /** student id => true for boarders (full or weekly: student types BOARD, WEEKLY). */
+    private function boarders(array $ids): array
+    {
+        $ids = array_values(array_filter(array_map('intval', $ids)));
+        if (!$ids) return [];
+        $types = [];
+        foreach ($this->rows("SELECT id FROM student_types WHERE UPPER(code) IN ('BOARD', 'WEEKLY')") as $t) $types[] = (int) $t['id'];
+        if (!$types) return [];
+        $out = [];
+        foreach ($this->rows(
+            "SELECT id FROM students WHERE id IN (" . implode(',', $ids) . ") AND student_type_id IN (" . implode(',', $types) . ")"
+        ) as $row) {
+            $out[(int) $row['id']] = true;
+        }
+        return $out;
+    }
+
+    /** user id => full name of everyone who signed a line. */
+    private function signerNames(array $checks, array $extraIds = []): array
+    {
+        $ids = [];
+        array_walk_recursive($checks, static function ($v, $k) use (&$ids) { if ($k === 'checked_by' && $v) $ids[(int) $v] = true; });
+        foreach ($extraIds as $x) if ($x) $ids[(int) $x] = true;
+        if (!$ids) return [];
+        $users = $this->rows('SELECT id, person_id, username FROM users WHERE id IN (' . implode(',', array_keys($ids)) . ')');
+        $personIds = array_filter(array_map(static fn ($u) => (int) $u['person_id'], $users));
+        $names = [];
+        if ($personIds) {
+            foreach ($this->rows('SELECT id, first_name, last_name FROM persons WHERE id IN (' . implode(',', $personIds) . ')') as $p) {
+                $names[(int) $p['id']] = trim($p['first_name'] . ' ' . $p['last_name']);
+            }
+        }
+        $out = [];
+        foreach ($users as $u) $out[(int) $u['id']] = ($names[(int) $u['person_id']] ?? '') ?: (string) $u['username'];
         return $out;
     }
 

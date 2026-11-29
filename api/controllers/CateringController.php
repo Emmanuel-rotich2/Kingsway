@@ -147,12 +147,12 @@ class CateringController extends BaseController
 
     private ?\App\API\Modules\catering\KitchenService $kitchen = null;
 
-    /** Run a kitchen action; $write limits it to the Cateress and leadership. */
+    /** Run a kitchen action; $write limits it to the Food Store Manager and leadership. */
     private function kitchen(callable $fn, bool $write = false)
     {
         if (!$this->user) return $this->unauthorized('Authentication required');
         if ($write && !\App\API\Modules\catering\KitchenService::canWrite((array) $this->getUserRoleIds())) {
-            return $this->forbidden('The menu is planned by the kitchen (the Cateress) and the school office.');
+            return $this->forbidden('The menu is planned by the Food Store Manager and the school office.');
         }
         $this->kitchen ??= new \App\API\Modules\catering\KitchenService($this->db->getConnection());
         try {
@@ -233,7 +233,7 @@ class CateringController extends BaseController
             return $this->forbidden('The food store is kept by the food store manager.');
         }
         if ($write && !\App\API\Modules\inventory\FoodStoreService::canManage($roles)) {
-            return $this->forbidden('Only the Cateress, the food store manager and the school office change the food store.');
+            return $this->forbidden('Only the Food Store Manager and the school office change the food store.');
         }
         $this->foodStore ??= new \App\API\Modules\inventory\FoodStoreService($this->db->getConnection());
         try {

@@ -48,7 +48,7 @@ class InventoryController extends BaseController
         if (!$this->user) {
             return $this->unauthorized('Authentication required');
         }
-        if (!$this->userHasAny(['inventory.admin'], array_merge([3, 4, 10, 14, 71], $extraRoles), ['director', 'school administrator', 'accountant', 'uniform store manager', 'food store manager'])) {
+        if (!$this->userHasAny(['inventory.admin'], array_merge([3, 4, 10, 14, 71, 74], $extraRoles), ['director', 'school administrator', 'accountant', 'uniforms & merchandise shop manager', 'uniform store manager', 'food store manager', 'inventory manager'])) {
             return $this->forbidden('Store records are kept by the stores and the accounts office.');
         }
         return null;
@@ -470,7 +470,7 @@ class InventoryController extends BaseController
      */
     public function getSuppliersList($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->guardInventoryRecords([16])  /* catering orders food */) return $guard;
+        if ($guard = $this->guardInventoryRecords()  /* the Food Store Manager (71) orders food */) return $guard;
         $result = $this->api->listSuppliers($data);
         return $this->handleResponse($result);
     }
@@ -553,7 +553,7 @@ class InventoryController extends BaseController
      */
     public function getPurchaseOrdersList($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->guardInventoryRecords([16])  /* catering orders food */) return $guard;
+        if ($guard = $this->guardInventoryRecords()  /* the Food Store Manager (71) orders food */) return $guard;
         $result = $this->api->listPurchaseOrders($data);
         return $this->handleResponse($result);
     }
@@ -643,7 +643,7 @@ class InventoryController extends BaseController
      */
     public function getRequisitionsList($id = null, $data = [], $segments = [])
     {
-        if ($guard = $this->guardInventoryRecords([16])  /* catering orders food */) return $guard;
+        if ($guard = $this->guardInventoryRecords()  /* the Food Store Manager (71) orders food */) return $guard;
         $result = $this->api->listRequisitions($data);
         return $this->handleResponse($result);
     }

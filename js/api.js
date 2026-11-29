@@ -1008,6 +1008,19 @@ const AuthContext = (() => {
   }
 
   /**
+   * May the user take an action guarded by this permission? The same rule the
+   * server applies to school academic policy: the user holds the permission,
+   * or is the School Administrator (role 4, never locked out of school work).
+   * Use it to show or hide action buttons and manager-only content, so the
+   * page shows each user only what they may do.
+   */
+  function canAct(permissionCode) {
+    if (!currentUser) return false;
+    if (hasPermission(permissionCode)) return true;
+    return (currentUser.role_ids || []).some((id) => Number(id) === 4);
+  }
+
+  /**
    * Get current user
    */
   function getUser() {
@@ -1223,6 +1236,7 @@ const AuthContext = (() => {
     // it into the shared localStorage source.
     refreshToken: refreshAccessToken,
     hasPermission,
+    canAct,
     hasAnyPermission,
     hasAllPermissions,
     hasRole,
@@ -2077,6 +2091,11 @@ const ENDPOINT_PERMISSIONS = {
     "students_view",
     "finance_view",
   ],
+  "/students/parents/detail": [
+    "students_parents_view",
+    "students_view",
+    "finance_view",
+  ],
   "/students/parents/children": [
     "students_parents_view",
     "students_view",
@@ -2210,18 +2229,22 @@ const ENDPOINT_PERMISSIONS = {
   "/academic/grading-systems": { GET: ["academic_view", "assessments_view"] },
   "/academic/aggregation-overview": { GET: ["academic_view", "assessments_view"] },
   "/academic/aggregation-profile-resolve": { GET: ["academic_view", "assessments_view"] },
+  // Grading policy (bands, term weightings): grading_scales_manage
+  // (the School Administrator always; the server checks the same).
   "/academic/aggregation-profile": {
-    POST: ["academic_manage", "academics_manage", "academic_edit", "academics_edit"],
-    DELETE: ["academic_manage", "academics_manage", "academic_edit", "academics_edit"],
+    POST: ["grading_scales_manage"],
+    DELETE: ["grading_scales_manage"],
   },
   "/academic/grading-band": {
-    POST: ["academic_manage", "academics_manage", "assessments_rubric_manage"],
-    DELETE: ["academic_manage", "academics_manage", "assessments_rubric_manage"],
+    POST: ["grading_scales_manage"],
+    DELETE: ["grading_scales_manage"],
   },
   "/academic/sba-cba-export": { GET: ["academic_view", "assessments_view", "academic_manage"] },
-  "/academic/national-results-import": { POST: ["academic_manage", "academics_manage"] },
+  // Uploading and reviewing national results: national_results_manage.
+  // Everyone else gets the approved results only (the server filters).
+  "/academic/national-results-import": { POST: ["national_results_manage"] },
   "/academic/national-results": { GET: ["academic_view", "assessments_view", "academic_manage"] },
-  "/academic/national-results-review": { POST: ["academic_manage", "academics_manage"] },
+  "/academic/national-results-review": { POST: ["national_results_manage"] },
   "/academic/grading-systems-binding": {
     POST: ["academic_manage", "academics_manage", "academic_edit", "academics_edit"],
   },
@@ -5206,6 +5229,10 @@ window.API = {
       apiCall("/students/parents/list", "GET", null, filters),
     getParentDetails: async (parentId) =>
       apiCall(`/students/parents/get?parent_id=${parentId}`, "GET"),
+    // One parent with their family (household) and the fee rows behind the
+    // balance shown in the parents list.
+    getParentDetail: async (parentId) =>
+      apiCall(`/students/parents/detail?parent_id=${encodeURIComponent(parentId)}`, "GET"),
     getParentChildren: async (parentId) =>
       apiCall(`/students/parents/children?parent_id=${parentId}`, "GET"),
     createParentRecord: async (data) =>

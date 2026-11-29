@@ -60,7 +60,7 @@ class LearnerExitDocumentService
     {
         $learner = $this->clearance->learner($studentId, $yearId);
         if (!$learner['certificate_ready']) {
-            throw new InvalidArgumentException('Every mandatory clearance check must be cleared before the ' . strtolower($learner['document_label']) . ' is issued.', 422);
+            throw new InvalidArgumentException('The clearance form must be signed by every department, the Deputy Headteacher and the Headteacher, and given final approval by the School Administrator, before the ' . strtolower($learner['document_label']) . ' is printed.', 422);
         }
         $type = $learner['document_type'];
         $text = static fn ($v, int $max = 2000): ?string => ($v = trim((string) ($v ?? ''))) === '' ? null : mb_substr($v, 0, $max);

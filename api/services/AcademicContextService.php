@@ -440,7 +440,6 @@ class AcademicContextService
             'marks_entry' => $this->isGradingOpen(),
             'timetable_edit' => $this->isTimetableEditingOpen(),
             'class_assignment' => $this->areOperationsOpen(),
-            'student_promotion' => $this->areOperationsOpen(),
             'report_card_generation' => $this->isGradingOpen()
         ];
         

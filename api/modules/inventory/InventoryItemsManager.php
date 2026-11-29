@@ -41,6 +41,22 @@ class InventoryItemsManager extends BaseAPI
                 $bindings = array_merge($bindings, [$searchTerm, $searchTerm, $searchTerm, $searchTerm]);
             }
 
+            // Each store keeps its own items: general inventory (school
+            // property: furniture, equipment, stationery) by default; food
+            // (Food Store) and uniforms (Uniforms & Merchandise Shop) only
+            // when asked for by name.
+            $store = in_array(($params['store'] ?? ''), ['general', 'food', 'uniform', 'all'], true) ? $params['store'] : 'general';
+            if ($store !== 'all') {
+                $storeCats = $this->db->prepare('SELECT id FROM inventory_categories WHERE store = ?');
+                $storeCats->execute([$store]);
+                $catIds = array_map('intval', $storeCats->fetchAll(PDO::FETCH_COLUMN));
+                if ($catIds === []) {
+                    $where[] = '1 = 0';
+                } else {
+                    $where[] = 'i.category_id IN (' . implode(',', $catIds) . ')';
+                }
+            }
+
             // Category filter
             if (!empty($params['category_id'])) {
                 $where[] = "i.category_id = ?";

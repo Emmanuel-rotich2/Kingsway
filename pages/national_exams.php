@@ -17,8 +17,8 @@
       <small class="text-muted" id="natCohort"></small>
     </div>
     <div class="d-flex flex-wrap gap-2 d-print-none">
-      <button class="btn btn-outline-secondary btn-sm" type="button" id="natTemplateBtn"><i class="bi bi-file-earmark-spreadsheet me-1"></i>Template</button>
-      <button class="btn btn-primary btn-sm" type="button" id="natUploadBtn" data-year-write data-permission="academic_manage"><i class="bi bi-upload me-1"></i>Upload results</button>
+      <button class="btn btn-outline-secondary btn-sm" type="button" id="natTemplateBtn" hidden><i class="bi bi-file-earmark-spreadsheet me-1"></i>Template</button>
+      <button class="btn btn-primary btn-sm" type="button" id="natUploadBtn" data-year-write hidden><i class="bi bi-upload me-1"></i>Upload results</button>
       <button class="btn btn-outline-success btn-sm" type="button" id="natExportBtn"><i class="bi bi-download me-1"></i>Export CSV</button>
       <button class="btn btn-outline-secondary btn-sm" type="button" id="natPrintBtn"><i class="bi bi-printer me-1"></i>Print</button>
     </div>

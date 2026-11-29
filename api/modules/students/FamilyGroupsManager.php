@@ -397,6 +397,185 @@ class FamilyGroupsManager
     }
 
     /**
+     * One parent, as the All Parents "view" shows it: the person, the family
+     * (household) and every fee row behind the balance in the list.
+     *
+     * The list's balance is the SUM of student_fee_balances.balance over every
+     * learner linked to the parent; this returns exactly those rows, so the
+     * breakdown always adds up to the figure in the list. Per term:
+     *   balance = amount due (school fees + extra charges) - relief waived
+     *             - paid - credited - overpaid (paid beyond what was due,
+     *             carried as credit)
+     *   status  = credit (balance < 0) / no due (nothing billed) / paid
+     *             (balance 0) / partial (something paid) / pending
+     * Overall: owing when the total is above 0, otherwise cleared.
+     */
+    public function getParentDetail(int $parentId): array
+    {
+        try {
+            $stmt = $this->pdo->prepare(
+                "SELECT pa.id, pa.person_id, pa.occupation, pa.address, pa.status,
+                        pp.first_name, pp.middle_name, pp.last_name, pp.phone, pp.email, pp.national_id_no, pp.gender
+                   FROM parents pa JOIN persons pp ON pp.id = pa.person_id WHERE pa.id = ?"
+            );
+            $stmt->execute([$parentId]);
+            $parent = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$parent) {
+                return ['success' => false, 'message' => 'Parent not found', 'code' => 404];
+            }
+            $parent['full_name'] = trim(implode(' ', array_filter([$parent['first_name'], $parent['middle_name'], $parent['last_name']], static fn ($x) => trim((string) $x) !== '')));
+            $phones = $this->pdo->prepare("SELECT contact_value FROM person_contact_points WHERE person_id = ? AND channel = 'phone' ORDER BY id");
+            $phones->execute([(int) $parent['person_id']]);
+            $parent['other_phones'] = array_values(array_unique(array_map('strval', $phones->fetchAll(PDO::FETCH_COLUMN))));
+
+            // How this parent is linked to each learner.
+            $links = $this->pdo->prepare('SELECT student_id, relationship, is_primary_contact, is_emergency_contact FROM student_parents WHERE parent_id = ?');
+            $links->execute([$parentId]);
+            $linkRows = [];
+            foreach ($links->fetchAll(PDO::FETCH_ASSOC) as $l) $linkRows[(int) $l['student_id']] = $l;
+
+            // The family.
+            $household = null;
+            try {
+                $households = new \App\API\Services\HouseholdService($this->pdo);
+                $hh = $households->householdOf($parentId);
+                if ($hh > 0) {
+                    $h = $households->detail($hh);
+                    $household = [
+                        'id' => (int) $h['id'],
+                        'name' => (string) $h['name'],
+                        'managed' => (bool) $h['managed'],
+                        'portal_enabled' => (bool) $h['portal_enabled'],
+                        'has_account' => (bool) ($h['has_account'] ?? false),
+                        'account_username' => $h['account_username'] ?? null,
+                        'parents' => array_map(static fn ($x) => [
+                            'parent_id' => (int) $x['parent_id'],
+                            'name' => (string) $x['name'],
+                            'phones' => array_values($x['phones'] ?? []),
+                            'email' => $x['email'] ?? null,
+                            'account_holder' => (bool) ($x['account_holder'] ?? false),
+                        ], $h['parents'] ?? []),
+                        'learners' => array_map(static fn ($x) => [
+                            'student_id' => (int) $x['student_id'],
+                            'admission_no' => (string) $x['admission_no'],
+                            'name' => (string) $x['name'],
+                            'status' => $x['status'] ?? null,
+                        ], $h['learners'] ?? []),
+                        'pending_requests' => (int) ($h['pending_requests'] ?? 0),
+                    ];
+                }
+            } catch (\Throwable $householdError) {
+                $household = null;
+            }
+
+            $studentIds = array_keys($linkRows);
+            foreach ($household['learners'] ?? [] as $l) $studentIds[] = (int) $l['student_id'];
+            $studentIds = array_values(array_unique(array_map('intval', $studentIds)));
+
+            // Learners: name, admission number, current class.
+            $learners = [];
+            if ($studentIds !== []) {
+                $in = implode(',', array_fill(0, count($studentIds), '?'));
+                $q = $this->pdo->prepare(
+                    "SELECT student_id, admission_no, full_name, class_name, stream_name, student_type_name, student_status, is_current_year
+                       FROM " . ReadReplicaService::qualifiedRef('student_directory') . "
+                      WHERE student_id IN ($in)
+                      ORDER BY is_current_year DESC, academic_year_start_date DESC"
+                );
+                $q->execute($studentIds);
+                foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $sid = (int) $r['student_id'];
+                    if (isset($learners[$sid])) continue;
+                    $learners[$sid] = [
+                        'student_id' => $sid,
+                        'admission_no' => (string) $r['admission_no'],
+                        'name' => trim((string) $r['full_name']),
+                        'class_name' => trim(((string) $r['class_name']) . ' ' . ((string) ($r['stream_name'] ?? ''))),
+                        'student_type' => $r['student_type_name'] ?? null,
+                        'status' => $r['student_status'] ?? null,
+                    ];
+                }
+                foreach ($household['learners'] ?? [] as $l) {
+                    $learners[(int) $l['student_id']] ??= ['student_id' => (int) $l['student_id'], 'admission_no' => $l['admission_no'], 'name' => $l['name'], 'class_name' => '', 'student_type' => null, 'status' => $l['status']];
+                }
+            }
+            foreach ($learners as $sid => &$l) {
+                $link = $linkRows[$sid] ?? null;
+                $l['linked'] = $link !== null;
+                $l['relationship'] = $link['relationship'] ?? null;
+                $l['primary_contact'] = $link !== null && (int) $link['is_primary_contact'] === 1;
+                $l['emergency_contact'] = $link !== null && (int) $link['is_emergency_contact'] === 1;
+            }
+            unset($l);
+
+            // Fees: the same rows the list total is summed from (linked learners).
+            $fees = ['available' => false, 'rows' => [], 'by_learner' => [], 'total' => null, 'status' => 'unknown'];
+            $linkedIds = array_keys($linkRows);
+            try {
+                $view = ReadReplicaService::qualifiedRef('student_fee_balances');
+                $fees['available'] = true;
+                $total = 0.0;
+                if ($linkedIds !== []) {
+                    $in = implode(',', array_fill(0, count($linkedIds), '?'));
+                    $q = $this->pdo->prepare(
+                        "SELECT student_id, academic_year, academic_year_id, term_id, term_code, amount_due, amount_waived, amount_paid,
+                                amount_credited, balance, payment_status, latest_due_date, days_overdue
+                           FROM {$view} WHERE student_id IN ($in)
+                          ORDER BY student_id, academic_year, term_id"
+                    );
+                    $q->execute($linkedIds);
+                    foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $row = [
+                            'student_id' => (int) $r['student_id'],
+                            'academic_year' => (string) $r['academic_year'],
+                            'term' => (string) ($r['term_code'] ?: ('Term ' . $r['term_id'])),
+                            'term_id' => (int) $r['term_id'],
+                            'amount_due' => round((float) $r['amount_due'], 2),
+                            'amount_waived' => round((float) $r['amount_waived'], 2),
+                            'amount_paid' => round((float) $r['amount_paid'], 2),
+                            'amount_credited' => round((float) $r['amount_credited'], 2),
+                            'balance' => round((float) $r['balance'], 2),
+                            'payment_status' => (string) $r['payment_status'],
+                            // Paid is the part allocated to the term (up to what was
+                            // due); anything paid beyond it is carried as credit and
+                            // makes the balance negative. Shown so the row adds up.
+                            'amount_overpaid' => 0.0,
+                            'latest_due_date' => $r['latest_due_date'],
+                            'days_overdue' => (int) $r['days_overdue'],
+                        ];
+                        $row['amount_overpaid'] = max(0.0, round($row['amount_due'] - $row['amount_waived'] - $row['amount_paid'] - $row['amount_credited'] - $row['balance'], 2));
+                        $fees['rows'][] = $row;
+                        $sid = $row['student_id'];
+                        $fees['by_learner'][$sid] ??= ['student_id' => $sid, 'amount_due' => 0.0, 'amount_waived' => 0.0, 'amount_paid' => 0.0, 'amount_credited' => 0.0, 'amount_overpaid' => 0.0, 'balance' => 0.0];
+                        foreach (['amount_due', 'amount_waived', 'amount_paid', 'amount_credited', 'amount_overpaid', 'balance'] as $k) {
+                            $fees['by_learner'][$sid][$k] = round($fees['by_learner'][$sid][$k] + $row[$k], 2);
+                        }
+                        $total += $row['balance'];
+                    }
+                }
+                $fees['by_learner'] = array_values($fees['by_learner']);
+                $fees['total'] = round($total, 2);
+                $fees['status'] = $total > 0 ? 'owing' : ($total < 0 ? 'credit' : 'clear');
+            } catch (\RuntimeException $projectionError) {
+                $fees['available'] = false;
+            }
+
+            return [
+                'success' => true,
+                'data' => [
+                    'parent' => $parent,
+                    'household' => $household,
+                    'learners' => array_values($learners),
+                    'fees' => $fees,
+                ],
+            ];
+        } catch (Exception $e) {
+            \App\API\Services\Logger::legacyError('FamilyGroupsManager::getParentDetail error: ' . $e->getMessage());
+            return ['success' => false, 'message' => 'Unable to load the parent details', 'code' => 500];
+        }
+    }
+
+    /**
      * Create a new parent
      * 
      * @param array $data Parent data

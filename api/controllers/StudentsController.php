@@ -1623,7 +1623,8 @@ class StudentsController extends BaseController
             return $auth;
         }
 
-        $result = $this->api->updateAlumni($data);
+        $result = $this->api->updateAlumni($data, (int) $this->getUserId());
+        if (empty($result['success'])) return $this->badRequest($result['message'] ?? 'The alumni details could not be saved.');
         return $this->success($result);
     }
 
@@ -1632,12 +1633,43 @@ class StudentsController extends BaseController
      */
     public function postAlumniDelete($id = null, $data = [], $segments = [])
     {
-        if ($auth = $this->authorizeStudents(self::STUDENT_PROMOTE_PERMS, 'Insufficient permission to delete alumni')) {
+        // Deactivating (or reactivating) an alumni record is for the School
+        // Administrator (permission alumni_deactivate); the page hides the
+        // button from everyone else.
+        if (!$this->userHasAny(['alumni_deactivate'], [4])) {
+            return $this->forbidden('Only the School Administrator can deactivate alumni records');
+        }
+        $studentId = (int) ($id ?? $data['student_id'] ?? $data['id'] ?? 0);
+        $active = filter_var($data['active'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $result = $this->api->setAlumniActive($studentId, $active, (int) $this->getUserId(), $data['reason'] ?? null);
+        if (empty($result['success'])) return $this->badRequest($result['message'] ?? 'The alumni record could not be changed.');
+        return $this->success($result);
+    }
+
+    /**
+     * GET /api/students/alumni-profile/{studentId}: the full record behind
+     * the Alumni "view". Fees and discipline are included only for users
+     * allowed to see them.
+     */
+    public function getAlumniProfile($id = null, $data = [], $segments = [])
+    {
+        if ($auth = $this->authorizeStudents(self::STUDENT_VIEW_PERMS, 'Insufficient permission to view alumni')) {
             return $auth;
         }
-
-        $result = $this->api->deleteAlumni($data);
-        return $this->success($result);
+        $studentId = (int) ($id ?? $data['student_id'] ?? 0);
+        if ($studentId <= 0) return $this->badRequest('Student ID is required');
+        $result = $this->api->getAlumniProfile($studentId);
+        if (empty($result['success'])) return $this->notFound($result['message'] ?? 'Alumni record not found');
+        $record = $result['data'];
+        $record['can'] = [
+            'fees' => (bool) $this->userHasAny(['finance_view', 'fees_view', 'finance_fees_view', 'students_fees_view'], [4]),
+            'discipline' => (bool) $this->userHasAny(['discipline_view', 'students_discipline_view'], [4]),
+            'edit' => (bool) $this->userHasAny(self::STUDENT_EDIT_PERMS, [4]),
+            'deactivate' => (bool) $this->userHasAny(['alumni_deactivate'], [4]),
+        ];
+        if (!$record['can']['fees']) $record['fees'] = null;
+        if (!$record['can']['discipline']) $record['discipline'] = null;
+        return $this->success($record, 'Alumni record loaded');
     }
 
     /**
@@ -1971,6 +2003,23 @@ class StudentsController extends BaseController
     }
 
     /**
+     * GET /api/students/parents/detail?parent_id=N
+     * One parent with their family (household) and the fee rows behind the
+     * balance shown in the parents list.
+     */
+    public function getParentsDetail($id = null, $data = [], $segments = [])
+    {
+        if ($auth = $this->authorizeStudents(self::PARENT_ACCESS_PERMS, 'Insufficient permission to view parent records')) {
+            return $auth;
+        }
+        $parentId = (int) ($id ?? ($data['parent_id'] ?? 0));
+        if ($parentId <= 0) {
+            return $this->badRequest('parent_id is required');
+        }
+        return $this->handleResponse($this->familyGroupsManager->getParentDetail($parentId));
+    }
+
+    /**
      * GET /api/students/parents/children
      */
     public function getParentsChildren($id = null, $data = [], $segments = [])
@@ -2267,44 +2316,232 @@ class StudentsController extends BaseController
      */
     public function getClearanceLeavers($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['students_view', 'students_view_all', 'finance_view'])) {
+        if (!$this->isClearanceParticipant()) {
             return $this->forbidden('You cannot view student clearance');
         }
         return $this->clearanceCall(function ($service, $db) use ($data) {
             $filters = is_array($data) ? $data : [];
-            return $service->leavers((int) \App\API\Services\YearScope::listYear($db, $filters)['year_id'], $filters);
+            $out = $service->leavers((int) \App\API\Services\YearScope::listYear($db, $filters)['year_id'], $filters);
+            $out['learners'] = array_map(fn ($l) => $this->clearanceView($l), $out['learners']);
+            $out['my_lines'] = $this->myClearanceLines();
+            $out['can_issue'] = $this->canIssueExitDocuments();
+            $out['can_see_fees'] = $this->canSeeClearanceFees();
+            if (!$out['can_see_fees']) { $out['summary']['owing'] = null; $out['summary']['overpaid'] = null; }
+            return $out;
         }, 'Clearance loaded');
     }
 
-    /** POST /api/students/clearance-start {student_id, academic_year_id} */
+    /** POST /api/students/clearance-start {student_id, academic_year_id}: opens the learner's clearance form. */
     public function postClearanceStart($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['students_edit', 'students_manage', 'finance_manage', 'students_create'])) {
-            return $this->forbidden('You cannot start a clearance');
+        if (!$this->isClearanceParticipant()) {
+            return $this->forbidden('You cannot open a clearance');
         }
         $data = is_array($data) ? $data : [];
-        return $this->clearanceCall(fn ($service) => $service->start(
+        return $this->clearanceCall(fn ($service) => $this->clearanceView($service->start(
             (int) ($data['student_id'] ?? 0),
             (int) ($data['academic_year_id'] ?? 0),
             (int) ($this->user['user_id'] ?? $this->user['id'] ?? 0) ?: null
-        ), 'Clearance started');
+        )), 'Clearance opened');
     }
 
-    /** POST /api/students/clearance-decide {student_id, academic_year_id, type, status, note} */
+    /**
+     * POST /api/students/clearance-decide {student_id, academic_year_id, type, status, note}
+     * Each signatory signs only their own line (clearance_sign_<line>, or
+     * their role); the School Administrator may sign for a department, with
+     * a note saying why.
+     */
     public function postClearanceDecide($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['students_edit', 'students_manage', 'finance_manage', 'students_create', 'library_manage', 'inventory_manage'])) {
-            return $this->forbidden('You cannot record a clearance decision');
-        }
         $data = is_array($data) ? $data : [];
-        return $this->clearanceCall(fn ($service) => $service->decide(
+        $type = (string) ($data['type'] ?? '');
+        $checks = \App\API\Services\StudentClearanceService::CHECKS;
+        if (!isset($checks[$type]) || !in_array($type, $this->myClearanceLines(), true)) {
+            return $this->forbidden('Only the ' . ($checks[$type]['signatory'] ?? 'responsible officer') . ' signs this line of the clearance');
+        }
+        $own = (bool) array_intersect($this->getUserRoleIds(), $checks[$type]['roles']) || $this->userHasPermission('clearance_sign_' . $type);
+        $note = isset($data['note']) ? trim((string) $data['note']) : null;
+        if (!$own && ($note === null || $note === '')) {
+            return $this->badRequest('You are signing for the ' . $checks[$type]['signatory'] . '. Note why.');
+        }
+        $signedAs = $own ? $checks[$type]['signatory'] : 'School Administrator, for the ' . $checks[$type]['signatory'];
+        return $this->clearanceCall(fn ($service) => $this->clearanceView($service->decide(
             (int) ($data['student_id'] ?? 0),
             (int) ($data['academic_year_id'] ?? 0),
-            (string) ($data['type'] ?? ''),
+            $type,
             (string) ($data['status'] ?? ''),
-            isset($data['note']) ? (string) $data['note'] : null,
-            (int) ($this->user['user_id'] ?? $this->user['id'] ?? 0) ?: null
-        ), 'Clearance updated');
+            $note,
+            (int) ($this->user['user_id'] ?? $this->user['id'] ?? 0) ?: null,
+            $signedAs
+        )), 'Clearance updated');
+    }
+
+    /**
+     * POST /api/students/clearance-charge
+     * {student_id, academic_year_id, type, kind, item, description, amount, library_issue_id?, library_fine_id?}
+     * A department records a lost / damaged / unreturned item; it is billed to the fee account.
+     */
+    public function postClearanceCharge($id = null, $data = [], $segments = [])
+    {
+        $data = is_array($data) ? $data : [];
+        $type = (string) ($data['type'] ?? '');
+        if (!in_array($type, \App\API\Services\ClearanceChargeService::CHARGING_LINES, true) || !in_array($type, $this->myClearanceLines(), true)) {
+            return $this->forbidden('Only the department signing this line records its charges');
+        }
+        return $this->clearanceCall(function ($service, $db) use ($data, $type) {
+            $studentId = (int) ($data['student_id'] ?? 0);
+            $yearId = (int) ($data['academic_year_id'] ?? 0);
+            $learner = $service->start($studentId, $yearId, $this->clearanceUserId());
+            (new \App\API\Services\ClearanceChargeService($db))->add($learner, $yearId, $type, $data, $this->clearanceUserId());
+            return $this->clearanceView($service->learner($studentId, $yearId));
+        }, 'Charge recorded and billed to the fee account');
+    }
+
+    /**
+     * POST /api/students/clearance-charge-resolve {student_id, academic_year_id, charge_id, action: cancel|waive, note}
+     * cancel: the department that recorded it (a mistake); waive: the School Administrator writes it off, with a reason.
+     */
+    public function postClearanceChargeResolve($id = null, $data = [], $segments = [])
+    {
+        $data = is_array($data) ? $data : [];
+        $action = (string) ($data['action'] ?? '');
+        if ($action === 'waive' && !$this->userHasAny(['clearance_charges_waive'], [4])) {
+            return $this->forbidden('Only the School Administrator writes off a clearance charge');
+        }
+        if (!in_array($action, ['cancel', 'waive'], true)) {
+            return $this->badRequest('Choose cancel or waive');
+        }
+        return $this->clearanceCall(function ($service, $db) use ($data, $action) {
+            $studentId = (int) ($data['student_id'] ?? 0);
+            $yearId = (int) ($data['academic_year_id'] ?? 0);
+            $chargeId = (int) ($data['charge_id'] ?? 0);
+            $learner = $service->learner($studentId, $yearId);
+            $charges = new \App\API\Services\ClearanceChargeService($db);
+            if ($action === 'waive') {
+                $charges->waive($learner, $yearId, $chargeId, $data['note'] ?? null, $this->clearanceUserId());
+            } else {
+                $line = null;
+                foreach ($learner['checks'] as $c) foreach ($c['charges'] as $x) {
+                    if ((int) $x['id'] !== $chargeId) continue;
+                    if ($x['source_type'] === 'checklist') {
+                        throw new \InvalidArgumentException('This charge comes from a checklist item: change the item instead (for example to Returned).', 422);
+                    }
+                    $line = $c['type'];
+                }
+                if ($line === null || !in_array($line, $this->myClearanceLines(), true)) {
+                    throw new \InvalidArgumentException('Only the department that recorded this charge can cancel it.', 422);
+                }
+                $charges->cancel($learner, $yearId, $chargeId, $line, $data['note'] ?? null, $this->clearanceUserId());
+            }
+            return $this->clearanceView($service->learner($studentId, $yearId));
+        }, $action === 'waive' ? 'Charge written off' : 'Charge cancelled');
+    }
+
+    /**
+     * POST /api/students/clearance-checklist {student_id, academic_year_id, entry_id, outcome, cost?, note?}
+     * The department checks one item of its list. Lost / damaged items are
+     * charged to the fee account. Changing an item on a signed line reopens it.
+     */
+    public function postClearanceChecklist($id = null, $data = [], $segments = [])
+    {
+        $data = is_array($data) ? $data : [];
+        return $this->clearanceCall(function ($service, $db) use ($data) {
+            $studentId = (int) ($data['student_id'] ?? 0);
+            $yearId = (int) ($data['academic_year_id'] ?? 0);
+            $entryId = (int) ($data['entry_id'] ?? 0);
+            $learner = $service->learner($studentId, $yearId);
+            $line = null;
+            foreach ($learner['checks'] as $c) foreach ($c['checklist'] as $e) if ($e['id'] === $entryId) $line = $c;
+            if ($line === null) throw new \InvalidArgumentException('Checklist item not found.', 404);
+            if (!in_array($line['type'], $this->myClearanceLines(), true)) {
+                throw new \InvalidArgumentException('Only the ' . $line['signatory'] . ' checks this item.', 422);
+            }
+            (new \App\API\Services\ClearanceChecklistService($db))->record(
+                $learner, $yearId, $entryId, (string) ($data['outcome'] ?? ''),
+                isset($data['cost']) && $data['cost'] !== '' ? (float) $data['cost'] : null,
+                isset($data['note']) ? (string) $data['note'] : null,
+                $this->clearanceUserId()
+            );
+            if ($line['status'] === 'cleared') {
+                $service->decide($studentId, $yearId, $line['type'], 'pending', 'Reopened: a checklist item changed', $this->clearanceUserId());
+            }
+            return $this->clearanceView($service->learner($studentId, $yearId));
+        }, 'Checklist updated');
+    }
+
+    /** POST /api/students/clearance-checklist-item {student_id, academic_year_id, type, label, direction}: an extra item for this learner. */
+    public function postClearanceChecklistItem($id = null, $data = [], $segments = [])
+    {
+        $data = is_array($data) ? $data : [];
+        $type = (string) ($data['type'] ?? '');
+        if (!in_array($type, \App\API\Services\ClearanceChargeService::CHARGING_LINES, true) || !in_array($type, $this->myClearanceLines(), true)) {
+            return $this->forbidden('Only the department signing this line adds items to its checklist');
+        }
+        return $this->clearanceCall(function ($service, $db) use ($data, $type) {
+            $studentId = (int) ($data['student_id'] ?? 0);
+            $yearId = (int) ($data['academic_year_id'] ?? 0);
+            $learner = $service->start($studentId, $yearId, $this->clearanceUserId());
+            (new \App\API\Services\ClearanceChecklistService($db))->addItem($learner, $yearId, $type, (string) ($data['label'] ?? ''), (string) ($data['direction'] ?? 'returns'));
+            foreach ($learner['checks'] as $c) {
+                if ($c['type'] === $type && $c['status'] === 'cleared') {
+                    $service->decide($studentId, $yearId, $type, 'pending', 'Reopened: an item was added to the checklist', $this->clearanceUserId());
+                }
+            }
+            return $this->clearanceView($service->learner($studentId, $yearId));
+        }, 'Item added');
+    }
+
+    private function clearanceUserId(): ?int
+    {
+        return (int) ($this->user['user_id'] ?? $this->user['id'] ?? 0) ?: null;
+    }
+
+    /** Every signatory of the clearance form, plus anyone who views learners. */
+    private function isClearanceParticipant(): bool
+    {
+        return $this->myClearanceLines() !== []
+            || $this->userHasAny(['students_view_all', 'clearance_view'], [3, 4, 5]);
+    }
+
+    private function myClearanceLines(): array
+    {
+        return \App\API\Services\StudentClearanceService::signableFor(
+            $this->getUserRoleIds(),
+            (array) ($this->user['effective_permissions'] ?? [])
+        );
+    }
+
+    /** The final approver issues the leaving certificate / transfer letter. */
+    private function canIssueExitDocuments(): bool
+    {
+        return $this->userHasAny(['clearance_sign_final'], [3, 4]);
+    }
+
+    private function canSeeClearanceFees(): bool
+    {
+        return $this->userHasAny(['finance_view', 'clearance_sign_finance'], [3, 4, 5, 6, 10, 63]);
+    }
+
+    /** A learner's clearance as this user may see it: lines they sign are marked; fee amounts only for finance and leadership. */
+    private function clearanceView(array $l): array
+    {
+        $mine = $this->myClearanceLines();
+        foreach ($l['checks'] as &$c) {
+            $c['can_sign'] = in_array($c['type'], $mine, true) && $c['required'] && $l['document'] === null;
+            $c['can_charge'] = $c['can_sign'] && in_array($c['type'], \App\API\Services\ClearanceChargeService::CHARGING_LINES, true);
+        }
+        unset($c);
+        if (!$this->canSeeClearanceFees()) {
+            $l['balance'] = null;
+            $l['balance_label'] = null;
+            foreach ($l['checks'] as &$c) {
+                if ($c['type'] === 'finance') { $c['amount'] = null; if ($c['status'] !== 'blocked') $c['note'] = null; }
+            }
+            unset($c);
+        }
+        $l['can_issue'] = $this->canIssueExitDocuments();
+        $l['can_waive_charges'] = $this->userHasAny(['clearance_charges_waive'], [4]) && $l['document'] === null;
+        return $l;
     }
 
     /**
@@ -2314,8 +2551,8 @@ class StudentsController extends BaseController
      */
     public function getClearanceDocument($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['students_view', 'students_view_all', 'students_edit', 'students_manage'])) {
-            return $this->forbidden('You cannot view exit documents');
+        if (!$this->canIssueExitDocuments()) {
+            return $this->forbidden('The leaving certificate is issued by the School Administrator after the final approval');
         }
         $data = is_array($data) ? $data : [];
         return $this->clearanceCall(function ($service, $db) use ($data) {
@@ -2335,8 +2572,8 @@ class StudentsController extends BaseController
      */
     public function postClearanceDocumentIssue($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['students_edit', 'students_manage', 'students_create'])) {
-            return $this->forbidden('You cannot issue exit documents');
+        if (!$this->canIssueExitDocuments()) {
+            return $this->forbidden('The leaving certificate is issued by the School Administrator after the final approval');
         }
         if (method_exists($this, 'userCanPrint') && !$this->userCanPrint('students')) {
             return $this->forbidden('You do not have permission to print');
