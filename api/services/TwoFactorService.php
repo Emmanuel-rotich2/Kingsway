@@ -653,6 +653,42 @@ class TwoFactorService
     }
 
     public function getLoginChallenge(string $raw, ?int $userId = null): ?array { return $this->challenge($raw, $userId); }
+    /**
+     * Household sign-in: the code for this challenge goes to the phone that
+     * was typed (a parent of the household), not the account holder's number.
+     */
+    public function setChallengeDestination(string $raw, int $userId, string $phone): void
+    {
+        try {
+            $this->db->prepare("UPDATE user_two_factor_challenges SET destination_phone = ? WHERE challenge_hash = ? AND user_id = ? AND status = 'pending'")
+                ->execute([$phone, hash('sha256', $raw), $userId]);
+        } catch (\PDOException $e) {
+            // column not installed yet: the code goes to the account's own phone
+        }
+    }
+
+    /** Household sign-in: remember the phone or email that was typed. */
+    public function setChallengeIdentifier(string $raw, int $userId, string $identifier): void
+    {
+        try {
+            $this->db->prepare("UPDATE user_two_factor_challenges SET login_identifier = ? WHERE challenge_hash = ? AND user_id = ? AND status = 'pending'")
+                ->execute([mb_substr($identifier, 0, 150), hash('sha256', $raw), $userId]);
+        } catch (\PDOException $e) {
+            // column not installed yet
+        }
+    }
+
+    /** What was typed at sign-in for this challenge, whatever its status. */
+    public function challengeLoginIdentifier(string $raw, int $userId): string
+    {
+        try {
+            $row = $this->challenge($raw, $userId, ['pending', 'verified', 'consumed']);
+            return (string) ($row['login_identifier'] ?? '');
+        } catch (\PDOException $e) {
+            return '';
+        }
+    }
+
 
     public function markChallengeVerified(string $raw, int $userId): bool
     {

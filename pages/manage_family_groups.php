@@ -1,8 +1,10 @@
 <?php
 /**
- * Family Groups Page
- * Manage siblings, guardians, and household relationships
- * Embedded in app_layout.php
+ * Family Groups — households.
+ * A household is one family: its parents sign in to the parent portal as one
+ * account and every parent sees every child of the household. The School
+ * Administrator arranges households here and decides phone number changes.
+ * Embedded in app_layout.php.
  */
 
 $appBase = app_base_path();
@@ -14,257 +16,173 @@ $appBase = app_base_path();
         <div class="card-header bg-success text-white">
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <div>
-                    <h4 class="mb-0">
-                        <i class="bi bi-people me-2"></i>
-                        Family Groups
-                    </h4>
-                    <small id="scopeSubtitle">Manage siblings, guardians, and household relationships</small>
+                    <h1 class="h4 mb-0"><i class="bi bi-house-heart me-2"></i>Family Groups</h1>
+                    <small>One family, one portal account: every parent of a household sees all its children.</small>
                 </div>
                 <div class="btn-group">
-                    <button class="btn btn-light btn-sm" id="refreshBtn">
-                        <i class="bi bi-arrow-clockwise"></i> Refresh
-                    </button>
-                    <button class="btn btn-outline-light btn-sm" id="exportBtn">
-                        <i class="bi bi-download"></i> Export
-                    </button>
-                    <button class="btn btn-light btn-sm" id="addParentBtn">
-                        <i class="bi bi-plus-circle"></i> Add Parent
-                    </button>
+                    <button type="button" class="btn btn-light btn-sm" id="hhNewBtn"><i class="bi bi-plus-circle me-1"></i>New household</button>
+                    <button type="button" class="btn btn-outline-light btn-sm" id="hhExportBtn"><i class="bi bi-filetype-csv me-1"></i>CSV</button>
+                    <button type="button" class="btn btn-outline-light btn-sm" id="hhPrintBtn"><i class="bi bi-printer me-1"></i>Print</button>
                 </div>
             </div>
         </div>
 
         <div class="card-body">
+            <ul class="nav nav-tabs mb-3" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="tabHouseholds" data-bs-toggle="tab" data-bs-target="#paneHouseholds" type="button" role="tab" aria-controls="paneHouseholds" aria-selected="true">Households</button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="tabRequests" data-bs-toggle="tab" data-bs-target="#paneRequests" type="button" role="tab" aria-controls="paneRequests" aria-selected="false">
+                        Phone number requests <span class="badge text-bg-warning ms-1 d-none" id="hhReqBadge">0</span>
+                    </button>
+                </li>
+            </ul>
 
-            <!-- Filters -->
-            <div class="row g-3 mb-4">
-                <div class="col-xl-3 col-md-6">
-                    <label class="form-label fw-semibold">Class</label>
-                    <select class="form-select" id="classFilter">
-                        <option value="">All Classes</option>
-                    </select>
-                </div>
-
-                <div class="col-xl-3 col-md-6">
-                    <label class="form-label fw-semibold">Stream</label>
-                    <select class="form-select" id="streamFilter">
-                        <option value="">All Streams</option>
-                    </select>
-                </div>
-
-                <div class="col-xl-3 col-md-6">
-                    <label class="form-label fw-semibold">Guardian Name/Phone</label>
-                    <input type="text" class="form-control" id="guardianFilter"
-                           placeholder="Search guardian...">
-                </div>
-
-                <div class="col-xl-3 col-md-6">
-                    <label class="form-label fw-semibold">Family Status</label>
-                    <select class="form-select" id="statusFilter">
-                        <option value="">All Status</option>
-                        <option value="active">Active</option>
-                        <option value="inactive">Inactive</option>
-                    </select>
-                </div>
-
-                <div class="col-xl-4 col-md-8">
-                    <label class="form-label fw-semibold">Search</label>
-                    <div class="input-group">
-                        <span class="input-group-text">
-                            <i class="bi bi-search"></i>
-                        </span>
-                        <input type="text" class="form-control" id="searchBox"
-                               placeholder="Search by student, guardian, phone, or family code">
-                    </div>
-                </div>
-
-                <!-- Filters load on change; no Apply button (Hard Rule 6). -->
-                <div class="col-xl-2 col-md-4 d-flex align-items-end">
-                    <button type="button" class="btn btn-link btn-sm text-secondary px-0" id="resetFiltersBtn">Clear filters</button>
-                </div>
-            </div>
-
-            <!-- Summary cards -->
-            <div class="row g-3 mb-4">
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-success text-white p-3">
-                                    <i class="bi bi-people"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">Total Families</small>
-                                    <h4 class="mb-0" id="totalFamilies">0</h4>
-                                </div>
-                            </div>
+            <div class="tab-content">
+                <!-- Households -->
+                <div class="tab-pane fade show active" id="paneHouseholds" role="tabpanel" aria-labelledby="tabHouseholds">
+                    <div class="row g-3 mb-3">
+                        <div class="col-lg-5">
+                            <label class="form-label fw-semibold" for="hhSearch">Search</label>
+                            <input type="search" class="form-control" id="hhSearch" placeholder="Family, parent, phone, learner or admission number">
+                        </div>
+                        <div class="col-lg-3 col-md-6">
+                            <label class="form-label fw-semibold" for="hhShape">Show</label>
+                            <select class="form-select" id="hhShape">
+                                <option value="">All households</option>
+                                <option value="shared">With two or more parents</option>
+                                <option value="no_learner">With no learner</option>
+                                <option value="requests">With a phone request waiting</option>
+                            </select>
+                        </div>
+                        <div class="col-lg-2 col-md-6">
+                            <label class="form-label fw-semibold" for="hhPortal">Portal</label>
+                            <select class="form-select" id="hhPortal">
+                                <option value="">Any</option>
+                                <option value="on">Portal on</option>
+                                <option value="off">Portal off</option>
+                            </select>
                         </div>
                     </div>
+
+                    <div class="row g-3 mb-3" id="hhStats">
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">Households</small><div class="h4 mb-0" data-stat="households">0</div></div></div></div>
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">Two or more parents</small><div class="h4 mb-0" data-stat="shared">0</div></div></div></div>
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">Portal on</small><div class="h4 mb-0" data-stat="portal_on">0</div></div></div></div>
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">No learner</small><div class="h4 mb-0" data-stat="no_learner">0</div></div></div></div>
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">Learners with no household</small><div class="h4 mb-0" data-stat="learners_without_household">0</div></div></div></div>
+                        <div class="col-6 col-xl-2"><div class="card border-0 bg-light h-100"><div class="card-body py-2"><small class="text-muted">Phone requests waiting</small><div class="h4 mb-0" data-stat="pending_requests">0</div></div></div></div>
+                    </div>
+
+                    <div class="alert alert-danger d-none" id="hhError" role="alert"></div>
+                    <div class="table-responsive print-area" id="hhPrintArea">
+                        <table class="table table-hover align-middle" id="hhTable">
+                            <caption class="visually-hidden">Households</caption>
+                            <thead class="table-light">
+                                <tr>
+                                    <th scope="col">Household</th>
+                                    <th scope="col">Parents and phones</th>
+                                    <th scope="col">Children</th>
+                                    <th scope="col">Portal</th>
+                                    <th scope="col" class="d-print-none">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="hhBody"><tr><td colspan="5" class="text-muted">Loading…</td></tr></tbody>
+                        </table>
+                    </div>
+                    <small class="text-muted" id="hhCount"></small>
                 </div>
 
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-primary text-white p-3">
-                                    <i class="bi bi-mortarboard"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">Students Linked</small>
-                                    <h4 class="mb-0" id="studentsLinked">0</h4>
-                                </div>
-                            </div>
+                <!-- Phone number requests -->
+                <div class="tab-pane fade" id="paneRequests" role="tabpanel" aria-labelledby="tabRequests">
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-3">
+                            <label class="form-label fw-semibold" for="reqStatus">Status</label>
+                            <select class="form-select" id="reqStatus">
+                                <option value="pending">Waiting</option>
+                                <option value="approved">Approved</option>
+                                <option value="rejected">Not approved</option>
+                                <option value="all">All</option>
+                            </select>
                         </div>
                     </div>
-                </div>
-
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-warning text-dark p-3">
-                                    <i class="bi bi-person-minus"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">No Family Group</small>
-                                    <h4 class="mb-0" id="studentsWithoutFamily">0</h4>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-info text-white p-3">
-                                    <i class="bi bi-people-cog"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">Multiple Students</small>
-                                    <h4 class="mb-0" id="multipleStudents">0</h4>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-danger text-white p-3">
-                                    <i class="bi bi-telephone-slash"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">Missing Contact</small>
-                                    <h4 class="mb-0" id="missingContact">0</h4>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="col-xl-2 col-md-4">
-                    <div class="card border-0 bg-light h-100">
-                        <div class="card-body">
-                            <div class="d-flex align-items-center gap-3">
-                                <div class="rounded-circle bg-secondary text-white p-3">
-                                    <i class="bi bi-cash"></i>
-                                </div>
-                                <div>
-                                    <small class="text-muted">Outstanding</small>
-                                    <h4 class="mb-0" id="outstandingBalance">0</h4>
-                                </div>
-                            </div>
-                        </div>
+                    <div class="table-responsive">
+                        <table class="table align-middle" id="reqTable">
+                            <caption class="visually-hidden">Phone number change requests</caption>
+                            <thead class="table-light">
+                                <tr>
+                                    <th scope="col">Asked</th>
+                                    <th scope="col">Household</th>
+                                    <th scope="col">Parent</th>
+                                    <th scope="col">Current number</th>
+                                    <th scope="col">New number</th>
+                                    <th scope="col">Reason</th>
+                                    <th scope="col">Status</th>
+                                    <th scope="col">Decision</th>
+                                </tr>
+                            </thead>
+                            <tbody id="reqBody"><tr><td colspan="8" class="text-muted">Loading…</td></tr></tbody>
+                        </table>
                     </div>
                 </div>
             </div>
-
-            <!-- States -->
-            <div id="familiesLoading" class="alert alert-info d-none">
-                <i class="bi bi-arrow-clockwise fa-spin me-2"></i> Loading family groups...
-            </div>
-
-            <div id="familiesError" class="alert alert-danger d-none"></div>
-
-            <div id="familiesEmpty" class="alert alert-warning d-none">
-                <i class="bi bi-info-circle me-2"></i> No family groups found for the selected filters.
-            </div>
-
-            <!-- Main Table -->
-            <div class="card border-0 shadow-sm" id="familiesCard">
-                <div class="card-header bg-white">
-                    <strong>
-                        <i class="bi bi-list-ul me-2 text-success"></i>
-                        Parent/Guardian List
-                    </strong>
-                </div>
-
-                <div class="card-body table-responsive">
-                    <table class="table table-hover align-middle">
-                        <thead class="table-light">
-                            <tr>
-                                <th scope="col">Guardian</th>
-                                <th scope="col">Phone</th>
-                                <th scope="col">Email</th>
-                                <th scope="col">Students Count</th>
-                                <th scope="col">Student Names</th>
-                                <th scope="col">Status</th>
-                                <th scope="col">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="familiesTableBody">
-                            <tr>
-                                <td class="text-center text-muted">Loading...</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-
         </div>
     </div>
 </div>
 
-<!-- Family Detail Modal -->
-<div class="modal fade" id="familyModal" tabindex="-1" aria-hidden="true">
+<!-- Manage household -->
+<div class="modal fade" id="hhModal" tabindex="-1" aria-labelledby="hhModalTitle" aria-hidden="true">
     <div class="modal-dialog modal-dialog-scrollable modal-xl">
         <div class="modal-content border-0 shadow">
-
             <div class="modal-header bg-success text-white">
-                <div>
-                    <h5 class="modal-title mb-0">
-                        <i class="bi bi-people me-2"></i>
-                        Family Group Details
-                    </h5>
-                    <small id="modalSubtitle">Parent and linked students</small>
-                </div>
-                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                <h2 class="modal-title h5" id="hhModalTitle">Household</h2>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
-
             <div class="modal-body">
-                <div id="modalLoading" class="alert alert-info d-none">
-                    <i class="bi bi-arrow-clockwise fa-spin me-2"></i> Loading family details...
-                </div>
-
-                <div id="modalError" class="alert alert-danger d-none"></div>
-
-                <div id="modalFamilyContent">
-                    <!-- Family details will be rendered here -->
-                </div>
+                <div class="alert alert-danger d-none" id="hhModalError" role="alert"></div>
+                <div id="hhModalBody"><p class="text-muted">Loading…</p></div>
             </div>
-
             <div class="modal-footer">
-                <button class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
-                <button class="btn btn-success" id="linkStudentBtn">
-                    <i class="bi bi-link me-1"></i> Link Student
-                </button>
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
             </div>
-
         </div>
+    </div>
+</div>
+
+<!-- New household -->
+<div class="modal fade" id="hhNewModal" tabindex="-1" aria-labelledby="hhNewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <form class="modal-content border-0 shadow" id="hhNewForm" novalidate>
+            <div class="modal-header bg-success text-white">
+                <h2 class="modal-title h5" id="hhNewTitle">New household</h2>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label" for="hhNewName">Household name</label>
+                    <input class="form-control" id="hhNewName" required maxlength="120" placeholder="e.g. Kirui family">
+                </div>
+                <div class="mb-2">
+                    <label class="form-label" for="hhNewParentSearch">Parents</label>
+                    <input class="form-control" id="hhNewParentSearch" type="search" placeholder="Search a parent by name or phone">
+                    <div class="list-group mt-1" id="hhNewParentResults"></div>
+                    <div class="mt-2" id="hhNewParents"></div>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label" for="hhNewLearnerSearch">Learners <span class="text-muted">(optional)</span></label>
+                    <input class="form-control" id="hhNewLearnerSearch" type="search" placeholder="Search a learner by name or admission number">
+                    <div class="list-group mt-1" id="hhNewLearnerResults"></div>
+                    <div class="mt-2" id="hhNewLearners"></div>
+                </div>
+                <p class="small text-muted mb-0">A parent who was the only parent of their old household brings its children along. A parent leaving a household that keeps other parents comes alone.</p>
+                <div class="alert alert-danger d-none mt-3" id="hhNewError" role="alert"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-success">Create household</button>
+            </div>
+        </form>
     </div>
 </div>
 

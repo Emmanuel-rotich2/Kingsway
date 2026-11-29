@@ -2933,6 +2933,9 @@ return formatResponse(false, null, 'An internal error occurred.');
                 'parent_id' => $parent_id
             ]);
         }
+
+        // One household, one family (shared phone or shared learner).
+        (new \App\API\Services\HouseholdService($this->db))->afterLinkCreated((int) $parent_id, (int) $student_id);
     }
 
     private function resolveParentRelationship($parent_id)
