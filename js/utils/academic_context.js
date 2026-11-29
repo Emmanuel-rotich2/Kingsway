@@ -234,7 +234,6 @@
                 'marks_entry': this.state.isGradingOpen,
                 'timetable_edit': this.state.isTimetableEditingOpen,
                 'class_assignment': this.state.isAcademicOperationsOpen,
-                'student_promotion': this.state.isAcademicOperationsOpen,
                 'report_card_generation': this.state.isGradingOpen
             };
             

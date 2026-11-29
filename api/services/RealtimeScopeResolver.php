@@ -77,8 +77,9 @@ class RealtimeScopeResolver
      *   6  Deputy Head - Academic
      *   10 Accountant / Finance
      *   12 or 63 Discipline
-     *   14 Inventory Manager
-     *   16 Cateress
+     *   14 Uniforms & Merchandise Shop Manager
+     *   71 Food Store Manager (food store + kitchen; the Cateress role was folded in)
+     *   74 Inventory Manager (school property)
      *   18 Boarding Master
      *   30+ Transport, Health, Counselling, Security, etc.
      *
@@ -97,7 +98,8 @@ class RealtimeScopeResolver
             10 => ['finance'],
             12 => ['discipline'],
             14 => ['inventory'],
-            16 => ['catering'],
+            71 => ['catering', 'inventory'],   // Food Store Manager (also the catering lead; was 16 Cateress)
+            74 => ['inventory'],               // Inventory Manager (school property)
             18 => ['boarding'],
             30 => ['health'],
             31 => ['transport'],

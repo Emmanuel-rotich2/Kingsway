@@ -1,5 +1,5 @@
 <?php
-/** Uniform Store Manager analytics dashboard. */
+/** Uniforms & Merchandise Shop Manager dashboard (the school shop, outside the school compound). */
 $rootId = 'storeDashboard';
 ?>
 

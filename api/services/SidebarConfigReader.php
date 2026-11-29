@@ -469,13 +469,8 @@ class SidebarConfigReader
         // exposing the links created a UI/policy mismatch and led users to a
         // page that the route guard correctly denied. Their ordinary school
         // workflows remain unchanged.
-        if (in_array($roleId, [14, 16, 21, 23], true)) {
+        if (in_array($roleId, [14, 21, 23, 71, 74], true)) {
             $items = self::removeRoutes($items, ['manage_announcements', 'manage_email']);
-        }
-        // Menu administration is a system operation, not a catering role
-        // capability. The policy engine already denies it for role 16.
-        if ($roleId === 16) {
-            $items = self::removeRoutes($items, ['manage_menus']);
         }
         // School Administrator, Deputy Head (Discipline), and Chaplain links
         // follow the role_sidebars.php grants. Only the system-domain policy
@@ -936,6 +931,11 @@ class SidebarConfigReader
             'goods_received' => 'Inventory & Store',
             'vendor_invoices' => 'Inventory & Store',
             'manage_inventory' => 'Inventory & Store',
+            // School property (Inventory Manager, role 74)
+            'manage_stock' => 'Inventory & Store',
+            'low_stock_alerts' => 'Inventory & Store',
+            'manage_requisitions' => 'Inventory & Store',
+            'report_inventory_stock_levels' => 'Inventory & Procurement Reports',
             'manage_classes' => 'Learners',
             'class_streams' => 'Learners',
             'class_capacity' => 'Learners',

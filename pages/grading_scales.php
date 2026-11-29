@@ -14,12 +14,15 @@
  */
 ?>
 <style>
-/* Read-only for everyone except the School Administrator (server enforces too). */
+/* Content and actions follow RBAC (the server enforces the same rules):
+   grading policy for grading_scales_manage, national results uploads and
+   reviews for national_results_manage; everyone else reads. */
 #gradingScalesRoot.gs-readonly [data-curriculum-manage] { display: none !important; }
+#gradingScalesRoot.gs-national-readonly [data-national-manage] { display: none !important; }
 </style>
-<div class="container-fluid px-3 gs-readonly" id="gradingScalesRoot">
+<div class="container-fluid px-3 gs-readonly gs-national-readonly" id="gradingScalesRoot">
     <div class="alert alert-info py-2 small d-none" id="gsReadOnlyNotice">
-        <i class="bi bi-eye me-1"></i> You are viewing the school's grading scales in read-only mode. Only the School Administrator can change them.
+        <i class="bi bi-eye me-1"></i> You are viewing the school's grading scales. Changing them is for those who manage grading policy.
     </div>
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
         <div>
@@ -54,7 +57,7 @@
         </li>
         <li class="nav-item" role="presentation">
             <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabNational" type="button" role="tab">
-                <i class="bi bi-file-earmark-arrow-up me-1"></i> National Results Import
+                <i class="bi bi-file-earmark-arrow-up me-1"></i> <span id="gsNationalTabLabel">National Results</span>
             </button>
         </li>
     </ul>
@@ -81,7 +84,7 @@
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <h6 class="mb-0"><i class="bi bi-sliders me-1"></i> Formative + Summative Profiles</h6>
                                 <div class="d-flex gap-2">
-                                    <button class="btn btn-outline-success btn-sm" data-curriculum-manage data-kw-onclick="GradingScalesCtrl.exportProfilesCsv()">
+                                    <button class="btn btn-outline-success btn-sm" data-kw-onclick="GradingScalesCtrl.exportProfilesCsv()">
                                         <i class="bi bi-filetype-csv me-1"></i> CSV
                                     </button>
                                     <button class="btn btn-outline-secondary btn-sm" data-kw-onclick="window.print()"><i class="bi bi-printer"></i></button>
@@ -169,7 +172,7 @@
         <!-- ======================= TAB 4: NATIONAL RESULTS ======================= -->
         <div class="tab-pane fade" id="tabNational" role="tabpanel">
             <div class="row g-3">
-                <div class="col-lg-5" data-curriculum-manage>
+                <div class="col-lg-5" data-national-manage>
                     <div class="card">
                         <div class="card-body">
                             <h6 class="mb-2"><i class="bi bi-file-earmark-arrow-up me-1"></i> Import KNEC Results (CSV)</h6>
@@ -187,20 +190,20 @@
                                 <label class="form-label small mb-1">CSV File</label>
                                 <input type="file" class="form-control form-control-sm" id="nrFile" accept=".csv,text/csv">
                             </div>
-                            <button class="btn btn-primary btn-sm" data-curriculum-manage data-kw-onclick="GradingScalesCtrl.importNational(event)">
+                            <button class="btn btn-primary btn-sm" data-national-manage data-kw-onclick="GradingScalesCtrl.importNational(event)">
                                 <i class="bi bi-upload me-1"></i> Import
                             </button>
                             <div id="nrImportFeedback" class="small mt-2"></div>
                         </div>
                     </div>
                 </div>
-                <div class="col-lg-7">
+                <div class="col-lg-7" id="nrResultsCol">
                     <div class="card">
                         <div class="card-body">
                             <div class="d-flex justify-content-between align-items-center mb-2">
-                                <h6 class="mb-0"><i class="bi bi-table me-1"></i> Imported National Results</h6>
+                                <h6 class="mb-0"><i class="bi bi-table me-1"></i> <span id="nrResultsTitle">National Results</span></h6>
                                 <div class="d-flex gap-2">
-                                    <select class="form-select form-select-sm" style="width:auto;" id="nrStatusFilter" data-kw-onchange="GradingScalesCtrl.loadNationalResults()">
+                                    <select class="form-select form-select-sm" style="width:auto;" id="nrStatusFilter" data-national-manage data-kw-onchange="GradingScalesCtrl.loadNationalResults()">
                                         <option value="">All statuses</option>
                                         <option value="pending_review">Pending review</option>
                                         <option value="approved">Approved</option>
@@ -215,7 +218,7 @@
                             <div class="table-responsive">
                                 <table class="table table-hover table-bordered table-sm align-middle" id="nationalResultsTable">
                                     <thead class="table-light">
-                                        <tr><th>Assessment</th><th>Adm No</th><th>Learner</th><th>Area</th><th>%</th><th>Status</th><th class="no-print">Review</th></tr>
+                                        <tr><th>Assessment</th><th>Adm No</th><th>Learner</th><th>Area</th><th>%</th><th>Status</th><th class="no-print" data-national-manage>Review</th></tr>
                                     </thead>
                                     <tbody></tbody>
                                 </table>

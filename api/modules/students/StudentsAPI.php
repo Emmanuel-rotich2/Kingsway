@@ -8617,6 +8617,26 @@ return [
             $stmt->execute($params);
             $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+            // What the school keeps after graduation (alumni_profiles): one
+            // keyed read for the whole list; an alumnus without a row is active.
+            $profiles = $this->alumniProfilesFor(array_column($rows, 'student_id'));
+            foreach ($rows as &$row) {
+                $pr = $profiles[(int) $row['student_id']] ?? [];
+                $row['id'] = (int) $row['student_id'];
+                $row['contact_email'] = $pr['contact_email'] ?? null;
+                $row['contact_phone'] = $pr['contact_phone'] ?? null;
+                $row['next_school'] = $pr['next_school'] ?? null;
+                $row['career_interest'] = $pr['career_interest'] ?? null;
+                $row['conduct_grade'] = $pr['conduct_grade'] ?? null;
+                $row['last_contact_date'] = $pr['last_contact_date'] ?? null;
+                $row['awards'] = $pr['awards'] ?? null;
+                $row['alumni_notes'] = $pr['notes'] ?? null;
+                $row['is_active_alumni'] = (int) ($pr['is_active'] ?? 1);
+                $row['deactivated_at'] = $pr['deactivated_at'] ?? null;
+                $row['deactivation_reason'] = $pr['deactivation_reason'] ?? null;
+            }
+            unset($row);
+
             return [
                 'success' => true,
                 'data' => $rows,
@@ -8627,50 +8647,233 @@ return [
         }
     }
 
-    /**
-     * Update alumni record.
-     * In the new schema the alumni concept is captured by student_transitions
-     * (transition_type='graduation') + persons/students. The legacy writable
-     * columns (contact_email, next_school, alumni_notes, etc.) have no direct
-     * replacement on student_transitions; accept the call as a no-op so the
-     * legacy route still resolves cleanly until a dedicated alumni profile
-     * table is introduced.
-     */
-    public function updateAlumni($data)
+    /** @return array<int, array> alumni_profiles rows by student id (empty before the table exists). */
+    private function alumniProfilesFor(array $studentIds): array
     {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $studentIds))));
+        if ($ids === []) return [];
         try {
-            $id = (int) ($data['id'] ?? ($data['transition_id'] ?? 0));
-            if (!$id) {
-                return ['success' => false, 'message' => 'Alumni ID is required.'];
-            }
-            // Verify the graduation transition exists.
-            $check = $this->db->prepare("
-                SELECT id FROM student_transitions
-                WHERE id = ? AND transition_type = 'graduation'
-            ");
-            $check->execute([$id]);
-            if (!$check->fetchColumn()) {
-                return ['success' => false, 'message' => 'Alumni record not found.'];
-            }
-            return ['success' => true, 'message' => 'Alumni updated successfully.'];
-        } catch (Exception $e) {
-            \App\API\Services\Logger::legacyError('[StudentsAPI] ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
-            return ['success' => false, 'message' => 'An internal error occurred.'];
+            $in = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $this->db->prepare("SELECT * FROM alumni_profiles WHERE student_id IN ($in)");
+            $stmt->execute($ids);
+            $out = [];
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) $out[(int) $r['student_id']] = $r;
+            return $out;
+        } catch (\Throwable $tableMissing) {
+            return [];
+        }
+    }
+
+    private function isAlumnus(int $studentId): bool
+    {
+        $stmt = $this->db->prepare("SELECT 1 FROM student_transitions WHERE student_id = ? AND transition_type = 'graduation' LIMIT 1");
+        $stmt->execute([$studentId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /**
+     * Save what the school keeps about an alumnus (contacts, next school,
+     * career interest, conduct, awards, notes) in alumni_profiles.
+     */
+    public function updateAlumni($data, int $userId = 0)
+    {
+        $studentId = (int) ($data['student_id'] ?? $data['id'] ?? 0);
+        if ($studentId <= 0 || !$this->isAlumnus($studentId)) {
+            return ['success' => false, 'message' => 'Choose an alumnus (a learner who has graduated).'];
+        }
+        $clean = static fn ($v, int $len) => ($v = trim((string) ($v ?? ''))) === '' ? null : mb_substr($v, 0, $len);
+        $email = $clean($data['contact_email'] ?? null, 150);
+        if ($email !== null && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return ['success' => false, 'message' => 'The email address is not valid.'];
+        }
+        $phone = $clean($data['contact_phone'] ?? null, 20);
+        if ($phone !== null) $phone = \App\API\Services\PhoneNumberNormalizer::normalize($phone) ?? $phone;
+        $lastContact = $clean($data['last_contact_date'] ?? null, 10);
+        if ($lastContact !== null && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $lastContact)) $lastContact = null;
+        try {
+            $this->db->prepare(
+                "INSERT INTO alumni_profiles (student_id, contact_email, contact_phone, next_school, career_interest, conduct_grade, last_contact_date, awards, notes, updated_by)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE contact_email = VALUES(contact_email), contact_phone = VALUES(contact_phone),
+                    next_school = VALUES(next_school), career_interest = VALUES(career_interest), conduct_grade = VALUES(conduct_grade),
+                    last_contact_date = VALUES(last_contact_date), awards = VALUES(awards), notes = VALUES(notes), updated_by = VALUES(updated_by)"
+            )->execute([
+                $studentId, $email, $phone,
+                $clean($data['next_school'] ?? null, 200), $clean($data['career_interest'] ?? null, 200),
+                $clean($data['conduct_grade'] ?? null, 20), $lastContact,
+                $clean($data['awards'] ?? null, 5000), $clean($data['alumni_notes'] ?? $data['notes'] ?? null, 5000),
+                $userId ?: null,
+            ]);
+            return ['success' => true, 'message' => 'Alumni details saved'];
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[StudentsAPI] updateAlumni: ' . $e->getMessage());
+            return ['success' => false, 'message' => 'The alumni details could not be saved.'];
+        }
+    }
+
+    /** Deactivate (or reactivate) an alumni record; the caller checks the permission. */
+    public function setAlumniActive(int $studentId, bool $active, int $userId, ?string $reason = null)
+    {
+        if ($studentId <= 0 || !$this->isAlumnus($studentId)) {
+            return ['success' => false, 'message' => 'Choose an alumnus (a learner who has graduated).'];
+        }
+        try {
+            $this->db->prepare(
+                "INSERT INTO alumni_profiles (student_id, is_active, deactivated_at, deactivated_by, deactivation_reason, updated_by)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE is_active = VALUES(is_active), deactivated_at = VALUES(deactivated_at),
+                    deactivated_by = VALUES(deactivated_by), deactivation_reason = VALUES(deactivation_reason), updated_by = VALUES(updated_by)"
+            )->execute([
+                $studentId, $active ? 1 : 0,
+                $active ? null : date('Y-m-d H:i:s'), $active ? null : ($userId ?: null),
+                $active ? null : (trim((string) $reason) !== '' ? mb_substr(trim((string) $reason), 0, 255) : null),
+                $userId ?: null,
+            ]);
+            return ['success' => true, 'message' => $active ? 'Alumni record reactivated' : 'Alumni record deactivated'];
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[StudentsAPI] setAlumniActive: ' . $e->getMessage());
+            return ['success' => false, 'message' => 'The alumni record could not be changed.'];
         }
     }
 
     /**
-     * Delete (soft) alumni record.
-     * No-op shim: graduation events are an audit-trail entry in
-     * student_transitions and cannot be deleted without violating the
-     * append-only history contract.
+     * Everything the school holds about one alumnus, for the Alumni "view":
+     * the learner, graduation, every year's class, family, fees, national
+     * assessments, discipline and the alumni details.
      */
-    public function deleteAlumni($data)
+    public function getAlumniProfile(int $studentId)
     {
-        return [
-            'success' => true,
-            'message' => 'Alumni record deactivated (no-op; graduation events are append-only in the new schema).',
-        ];
+        try {
+            $stmt = $this->db->prepare(
+                "SELECT s.id, s.admission_no, s.assessment_number, s.nemis_number, s.status, s.entry_source, s.admission_date, s.blood_group,
+                        st.name AS student_type, p.first_name, p.middle_name, p.last_name, p.gender, p.dob, p.photo_url
+                   FROM " . ReadReplicaService::qualifiedRef('students') . " s JOIN " . ReadReplicaService::qualifiedRef('persons') . " p ON p.id = s.person_id
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('student_types') . " st ON st.id = s.student_type_id
+                  WHERE s.id = ?"
+            );
+            $stmt->execute([$studentId]);
+            $learner = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$learner) return ['success' => false, 'message' => 'Learner not found'];
+            $learner['full_name'] = trim(implode(' ', array_filter([$learner['first_name'], $learner['middle_name'], $learner['last_name']], static fn ($x) => trim((string) $x) !== '')));
+            $learner['photo_url'] = (new \App\API\Services\UploadService())->publicUrl($learner['photo_url'] ?? null);
+
+            $grad = $this->getAlumni([]);
+            $graduation = null;
+            foreach (($grad['data'] ?? []) as $row) {
+                if ((int) $row['student_id'] === $studentId) { $graduation = $row; break; }
+            }
+
+            $enr = $this->db->prepare(
+                "SELECT ay.year_code, c.name AS class_name, sm.name AS stream_name, sae.enrollment_status, sae.enrolled_on
+                   FROM " . ReadReplicaService::qualifiedRef('student_academic_enrollments') . " sae
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_years') . " ay ON ay.id = sae.academic_year_id
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_class_streams') . " aycs ON aycs.id = sae.academic_year_class_stream_id
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_classes') . " ayc ON ayc.id = aycs.academic_year_class_id
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('classes') . " c ON c.id = ayc.class_id
+                   LEFT JOIN " . ReadReplicaService::qualifiedRef('streams') . " sm ON sm.id = aycs.stream_id
+                  WHERE sae.student_id = ?
+                  ORDER BY ay.start_date, sae.id"
+            );
+            $enr->execute([$studentId]);
+            $enrolments = $enr->fetchAll(PDO::FETCH_ASSOC);
+
+            $par = $this->db->prepare(
+                "SELECT sp.parent_id, sp.relationship, sp.is_primary_contact, sp.is_emergency_contact,
+                        TRIM(CONCAT_WS(' ', pp.first_name, pp.middle_name, pp.last_name)) AS name, pp.phone, pp.email
+                   FROM " . ReadReplicaService::qualifiedRef('student_parents') . " sp JOIN " . ReadReplicaService::qualifiedRef('parents') . " pa ON pa.id = sp.parent_id JOIN " . ReadReplicaService::qualifiedRef('persons') . " pp ON pp.id = pa.person_id
+                  WHERE sp.student_id = ?
+                  ORDER BY sp.is_primary_contact DESC, pa.id"
+            );
+            $par->execute([$studentId]);
+            $parents = $par->fetchAll(PDO::FETCH_ASSOC);
+            $family = null;
+            try {
+                $hh = $this->db->prepare("SELECT household_id FROM household_learners WHERE student_id = ? LIMIT 1");
+                $hh->execute([$studentId]);
+                $householdId = (int) $hh->fetchColumn();
+                if ($householdId > 0) {
+                    $hn = $this->db->prepare("SELECT name FROM households WHERE id = ?");
+                    $hn->execute([$householdId]);
+                    $family = $hn->fetchColumn() ?: null;
+                }
+            } catch (\Throwable $noHouseholds) {
+                $family = null;
+            }
+
+            $fees = ['available' => false, 'by_year' => [], 'total' => null];
+            try {
+                $f = $this->db->prepare(
+                    "SELECT academic_year, SUM(amount_due) AS due, SUM(amount_waived) AS relief, SUM(amount_paid) AS paid,
+                            SUM(amount_credited) AS credited, SUM(balance) AS balance
+                       FROM " . ReadReplicaService::qualifiedRef('student_fee_balances') . " WHERE student_id = ?
+                      GROUP BY academic_year ORDER BY academic_year"
+                );
+                $f->execute([$studentId]);
+                $fees['by_year'] = $f->fetchAll(PDO::FETCH_ASSOC);
+                $fees['total'] = round(array_sum(array_map(static fn ($r) => (float) $r['balance'], $fees['by_year'])), 2);
+                $fees['available'] = true;
+            } catch (\RuntimeException $projectionUnavailable) {
+                $fees['available'] = false;
+            }
+
+            $national = [];
+            try {
+                $n = $this->db->prepare(
+                    "SELECT exam_type, exam_year, learning_area_id, score, max_score, percentage, cbc_grade, points, pathway, remarks
+                       FROM national_exam_results WHERE student_id = ? ORDER BY exam_year, exam_type, learning_area_id"
+                );
+                $n->execute([$studentId]);
+                $national = $n->fetchAll(PDO::FETCH_ASSOC);
+                $areaIds = array_values(array_unique(array_filter(array_map('intval', array_column($national, 'learning_area_id')))));
+                $areas = [];
+                if ($areaIds) {
+                    $la = $this->db->prepare("SELECT id, name FROM " . ReadReplicaService::qualifiedRef('learning_areas') . " WHERE id IN (" . implode(',', array_fill(0, count($areaIds), '?')) . ")");
+                    $la->execute($areaIds);
+                    foreach ($la->fetchAll(PDO::FETCH_ASSOC) as $a) $areas[(int) $a['id']] = $a['name'];
+                }
+                foreach ($national as &$nr) { $nr['learning_area'] = $areas[(int) $nr['learning_area_id']] ?? null; }
+                unset($nr);
+            } catch (\Throwable $noNational) {
+                $national = [];
+            }
+
+            $discipline = ['cases' => 0, 'open' => 0];
+            try {
+                $enrolmentIds = [];
+                $ei = $this->db->prepare("SELECT id FROM " . ReadReplicaService::qualifiedRef('student_academic_enrollments') . " WHERE student_id = ?");
+                $ei->execute([$studentId]);
+                $enrolmentIds = array_map('intval', $ei->fetchAll(PDO::FETCH_COLUMN));
+                $statuses = [];
+                if ($enrolmentIds) {
+                    $d = $this->db->prepare("SELECT status FROM discipline_incidents WHERE student_academic_enrollment_id IN (" . implode(',', array_fill(0, count($enrolmentIds), '?')) . ")");
+                    $d->execute($enrolmentIds);
+                    $statuses = $d->fetchAll(PDO::FETCH_COLUMN);
+                }
+                $discipline = [
+                    'cases' => count($statuses),
+                    'open' => count(array_filter($statuses, static fn ($st) => !in_array($st, ['resolved', 'closed', 'dismissed'], true))),
+                ];
+            } catch (\Throwable $noDiscipline) {
+                $discipline = ['cases' => 0, 'open' => 0];
+            }
+
+            $profile = $this->alumniProfilesFor([$studentId])[$studentId] ?? null;
+
+            return ['success' => true, 'data' => [
+                'learner' => $learner,
+                'graduation' => $graduation,
+                'enrolments' => $enrolments,
+                'family' => $family,
+                'parents' => $parents,
+                'fees' => $fees,
+                'national_results' => $national,
+                'discipline' => $discipline,
+                'alumni' => $profile,
+            ]];
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[StudentsAPI] getAlumniProfile: ' . $e->getMessage());
+            return ['success' => false, 'message' => 'The alumni record could not be loaded.'];
+        }
     }
 
     /**

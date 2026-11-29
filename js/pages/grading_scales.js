@@ -17,18 +17,35 @@ window.GradingScalesCtrl = {
     },
 
     canManage: false,
+    canManageNational: false,
 
-    // Only the School Administrator edits grading policy; everyone else reads.
+    // RBAC (the server applies the same rules): grading policy for
+    // grading_scales_manage; uploading and reviewing national results for
+    // national_results_manage. Everyone else reads, and sees the approved
+    // (official) national results only.
     applyAccess() {
         const auth = window.AuthContext;
-        this.canManage = Boolean(auth?.hasRole?.('school_admin')
-            || (auth?.getRoles?.() || []).some(r => String(r?.name || r).trim().toLowerCase() === 'school administrator'));
-        document.getElementById('gradingScalesRoot')?.classList.toggle('gs-readonly', !this.canManage);
+        this.canManage = Boolean(auth?.canAct?.('grading_scales_manage'));
+        this.canManageNational = Boolean(auth?.canAct?.('national_results_manage'));
+        const root = document.getElementById('gradingScalesRoot');
+        root?.classList.toggle('gs-readonly', !this.canManage);
+        root?.classList.toggle('gs-national-readonly', !this.canManageNational);
         document.getElementById('gsReadOnlyNotice')?.classList.toggle('d-none', this.canManage);
+        const tab = document.getElementById('gsNationalTabLabel');
+        if (tab) tab.textContent = this.canManageNational ? 'National Results Import' : 'National Results';
+        const title = document.getElementById('nrResultsTitle');
+        if (title) title.textContent = this.canManageNational ? 'Imported National Results' : 'National Results (approved)';
+        // without the upload card the results use the full width
+        document.getElementById('nrResultsCol')?.classList.toggle('col-lg-12', !this.canManageNational);
+        document.getElementById('nrResultsCol')?.classList.toggle('col-lg-7', this.canManageNational);
     },
 
     denyWrite() {
-        window.showNotification?.('Only the School Administrator can change grading scales.', 'warning');
+        window.showNotification?.('You do not have permission to change grading policy.', 'warning');
+    },
+
+    denyNational() {
+        window.showNotification?.('You do not have permission to upload or review national results.', 'warning');
     },
 
     async init() {
@@ -607,7 +624,7 @@ window.GradingScalesCtrl = {
     // ---------------- Tab 4: national results ----------------
 
     async loadNationalResults() {
-        const status = document.getElementById("nrStatusFilter")?.value || "";
+        const status = this.canManageNational ? (document.getElementById("nrStatusFilter")?.value || "") : "approved";
         try {
             const payload = await window.API.academic.getNationalResults(status ? { import_status: status } : {});
             const d = payload && payload.results !== undefined ? payload : (payload?.data ?? {});
@@ -630,20 +647,20 @@ window.GradingScalesCtrl = {
                 <td>${this.escapeHtml(r.learning_area_code || "—")}</td>
                 <td class="text-end">${r.percentage !== null ? Number(r.percentage).toFixed(2) + "%" : "—"}</td>
                 <td><span class="badge ${badge}">${st.replace("_", " ")}</span></td>
-                <td class="no-print text-nowrap">
-                    ${st === "pending_review" ? `
-                        <button class="btn btn-outline-success btn-sm py-0 px-2" data-curriculum-manage
+                <td class="no-print text-nowrap" data-national-manage>
+                    ${st === "pending_review" && this.canManageNational ? `
+                        <button class="btn btn-outline-success btn-sm py-0 px-2" data-national-manage
                             data-kw-onclick="GradingScalesCtrl.reviewNational(${r.id}, 'approved')" title="Approve"><i class="bi bi-check-lg"></i></button>
-                        <button class="btn btn-outline-danger btn-sm py-0 px-2" data-curriculum-manage
+                        <button class="btn btn-outline-danger btn-sm py-0 px-2" data-national-manage
                             data-kw-onclick="GradingScalesCtrl.reviewNational(${r.id}, 'rejected')" title="Reject"><i class="bi bi-x-lg"></i></button>`
                     : ""}
                 </td>
             </tr>`;
-        }).join("") || '<tr><td colspan="7" class="text-center text-muted">No imported results</td></tr>';
+        }).join("") || `<tr><td colspan="7" class="text-center text-muted">${this.canManageNational ? "No imported results" : "No approved national results yet"}</td></tr>`;
     },
 
     async importNational(ev) {
-        if (!this.canManage) { ev?.preventDefault?.(); this.denyWrite(); return false; }
+        if (!this.canManageNational) { ev?.preventDefault?.(); this.denyNational(); return false; }
         const fileInput = document.getElementById("nrFile");
         const yearSelect = document.getElementById("nrYear");
         const feedback = document.getElementById("nrImportFeedback");
@@ -668,7 +685,7 @@ window.GradingScalesCtrl = {
     },
 
     async reviewNational(id, decision) {
-        if (!this.canManage) { this.denyWrite(); return false; }
+        if (!this.canManageNational) { this.denyNational(); return false; }
         try {
             await window.API.academic.reviewNationalResult(id, decision);
             showNotification("Result " + decision, "success");
@@ -679,6 +696,10 @@ window.GradingScalesCtrl = {
     },
 
     exportNationalCsv() {
+        if (window.AuthContext?.canExport && !window.AuthContext.canExport("assessments")) {
+            window.showNotification?.("You do not have permission to export results.", "error");
+            return;
+        }
         const rows = [["assessment_code", "admission_no", "learner", "learning_area", "percentage", "status"]];
         this.state.nationalResults.forEach(r => rows.push([
             r.assessment_code, r.admission_no || "", r.learner_name || "",

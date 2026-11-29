@@ -26,7 +26,7 @@
     "payment_reconciliation", "payment_records", "payroll", "payslips", "petty_cash", "purchase_orders",
     "special_needs", "staff_appointments", "staff_attendance", "staff_id_cards", "staff_leave", "staff_performance",
     "staff_role_assignments", "statutory_remittances", "student_counseling", "student_fund_transfers", "student_health", "student_id_cards", "photo_capture",
-    "student_leadership", "student_performance", "student_portfolio", "student_profiles", "student_promotion", "student_subject_performance",
+    "student_leadership", "student_performance", "student_portfolio", "student_profiles", "student_subject_performance",
     "student_welfare", "students_by_class", "students_overview", "students_with_balance", "subject_students_list", "supplier_payments",
     "teacher_performance_reviews", "teacher_workload", "transaction_approvals", "transport_fees", "transport_passengers", "uniform_discounts",
     "uniform_unit_tracking", "unmatched_payments", "vendors", "view_class_lists", "view_student_info", "welfare_records",

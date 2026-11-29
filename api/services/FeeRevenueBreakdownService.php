@@ -28,8 +28,12 @@ final class FeeRevenueBreakdownService
         $enrolments = ReadReplicaService::qualifiedRef('student_academic_enrollments');
         $schedules = ReadReplicaService::qualifiedRef('academic_year_fee_schedules');
 
+        // Only learners on the year's roll (enrolment active / completed /
+        // graduated): a bill left without an enrolment, or of a learner who
+        // transferred or withdrew, is not part of the year's roll.
         $base = "FROM {$obligations} sfo
-                 LEFT JOIN {$enrolments} sae ON sae.id = sfo.student_academic_enrollment_id
+                 JOIN {$enrolments} sae ON sae.id = sfo.student_academic_enrollment_id
+                  AND sae.enrollment_status IN ('active', 'completed', 'graduated')
                  JOIN {$schedules} ayfs ON ayfs.id = sfo.academic_year_fee_schedule_id
                  WHERE sfo.status NOT IN ('cancelled', 'void') AND ayfs.academic_year_id = ?";
         $params = [$yearId];
@@ -37,7 +41,7 @@ final class FeeRevenueBreakdownService
             $base .= ' AND ayfs.academic_year_term_id = ?';
             $params[] = $termId;
         }
-        $learner = 'COALESCE(sae.student_id, -sfo.student_academic_enrollment_id)';
+        $learner = 'sae.student_id';
         $measures = "COUNT(DISTINCT {$learner}) AS learners,
                      COALESCE(SUM(sfo.amount_due), 0) AS billed,
                      COALESCE(SUM(sfo.sponsored_waiver_amount), 0) AS sponsored";

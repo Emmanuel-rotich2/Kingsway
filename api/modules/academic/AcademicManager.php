@@ -6605,31 +6605,47 @@ la.learning_area_family_id, la.name AS learning_area_family,
             $params[] = (int) $query['class_id'];
         }
         return $this->dbQuery(
+            // The teacher's own schemes in every state (draft, submitted,
+            // approved). scheme_lesson_context holds approved schemes only and
+            // none of the columns this list filters on, so reading it failed
+            // with "unknown column" (42S22) for every teacher.
             "SELECT
-                slc.scheme_id AS id,
-                slc.learning_area_id AS subject_id,
-                slc.learning_area_name AS subject_name,
-                slc.class_name,
-                slc.class_id,
-                slc.aycs_id AS academic_year_class_stream_id,
-                slc.stream_id,
-                slc.stream_name,
-                slc.week_number,
-                slc.strand_name,
-                slc.sub_strand_name,
-                slc.scheme_workbook_id,
+                sw.id,
+                st.learning_area_id AS subject_id,
+                la.name AS subject_name,
+                c.name AS class_name,
+                c.id AS class_id,
+                sws.id AS academic_year_class_stream_id,
+                sws.stream_id,
+                sn.name AS stream_name,
+                ac.week_number,
+                strand.name AS strand_name,
+                substrand.name AS sub_strand_name,
+                sw.scheme_workbook_id,
                 swb.status AS workbook_status,
                 SUBSTRING(t.code, 2) AS term,
                 t.name AS term_name,
-                CASE WHEN swb.status = 'submitted' THEN 'pending' ELSE 'approved' END AS status,
-                CASE WHEN swb.status = 'submitted' OR swb.status = 'approved' THEN 100 WHEN swb.status = 'draft' THEN 50 ELSE 0 END AS progress,
-                slc.updated_at
-             FROM " . ReadReplicaService::qualifiedRef('scheme_lesson_context') . " slc
-             LEFT JOIN " . ReadReplicaService::qualifiedRef("scheme_workbooks") . " swb ON swb.id = slc.scheme_workbook_id
-             LEFT JOIN " . ReadReplicaService::qualifiedRef("academic_year_terms") . " ayt ON ayt.id = slc.academic_year_term_id
+                CASE WHEN swb.status = 'submitted' THEN 'pending' ELSE sw.status END AS status,
+                CASE WHEN swb.status IN ('submitted', 'approved') OR sw.status = 'approved' THEN 100 WHEN sw.status = 'draft' THEN 50 ELSE 0 END AS progress,
+                sw.updated_at
+             FROM " . ReadReplicaService::qualifiedRef('schemes_of_work') . " sw
+             JOIN " . ReadReplicaService::qualifiedRef('scheme_templates') . " st ON st.id = sw.scheme_template_id
+             JOIN " . ReadReplicaService::qualifiedRef('learning_areas') . " la ON la.id = st.learning_area_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_class_learning_areas') . " aycla ON aycla.id = sw.academic_year_class_learning_area_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_classes') . " ayc ON ayc.id = aycla.academic_year_class_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_class_stream_learning_areas') . " swsla ON swsla.id = sw.academic_year_class_stream_learning_area_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_class_streams') . " sws ON sws.id = swsla.academic_year_class_stream_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_classes') . " swc ON swc.id = sws.academic_year_class_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('classes') . " c ON c.id = COALESCE(swc.class_id, ayc.class_id)
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('streams') . " sn ON sn.id = sws.stream_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('scheme_workbooks') . " swb ON swb.id = sw.scheme_workbook_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('strands') . " strand ON strand.id = st.strand_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('sub_strands') . " substrand ON substrand.id = st.sub_strand_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_calendar') . " ac ON ac.id = sw.academic_year_calendar_week_id
+             LEFT JOIN " . ReadReplicaService::qualifiedRef('academic_year_terms') . " ayt ON ayt.id = ac.academic_year_term_id
              LEFT JOIN terms t ON t.id = ayt.term_id
              WHERE $where
-             ORDER BY slc.learning_area_name, slc.class_name, slc.scheme_id",
+             ORDER BY la.name, c.name, sw.id",
             $params
         )->fetchAll(PDO::FETCH_ASSOC);
     }

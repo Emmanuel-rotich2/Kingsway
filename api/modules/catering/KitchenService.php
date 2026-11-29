@@ -11,7 +11,8 @@ use RuntimeException;
  * what was actually prepared and served.
  *
  * Reads are open to any signed-in staff member (the menu is not private).
- * Planning and recording are for the Cateress (16), the Director (3) and
+ * Planning and recording are for the Food Store Manager (71, the former
+ * Cateress), the Director (3) and
  * the School Administrator (4).
  *
  * All reads are single-table keyed reads on the primary, so a change shows
@@ -19,7 +20,7 @@ use RuntimeException;
  */
 final class KitchenService
 {
-    public const WRITE_ROLES = [3, 4, 16];
+    public const WRITE_ROLES = [3, 4, 71];
     public const MEALS = ['breakfast', 'snack', 'lunch', 'dinner'];
     private const STATUSES = ['planned', 'prepared', 'served', 'cancelled'];
 
