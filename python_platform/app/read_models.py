@@ -2783,6 +2783,45 @@ def close_all_connections(all_threads: bool = False) -> None:
             pass
 
 
+_STAGE_TABLE = re.compile(r"__stage_[A-Za-z0-9_]+")
+
+
+def drop_orphaned_stage_tables(
+    config: Any, min_age_seconds: int = 900, connector: Callable[..., Any] | None = None
+) -> dict[str, Any]:
+    """Drop staging tables left in the reads schema by an interrupted refresh.
+
+    A refresh builds ``__stage_<target>_<hex>`` and swaps it in; on an error it
+    drops the stage itself. Only a process killed mid-refresh (shared-hosting
+    limits send SIGKILL, which runs no cleanup) leaves one behind, so the ticker
+    calls this when it starts. Tables younger than ``min_age_seconds`` may be a
+    refresh in progress in another process and are left alone.
+    """
+    reads_schema = getattr(config, "db_reads_schema", None)
+    if not reads_schema or not getattr(config, "read_models_enabled", False):
+        return {"status": "skipped", "dropped": 0}
+    connection = _open_mysql_connection(config, reads_schema, connector)
+    dropped: list[str] = []
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT TABLE_NAME FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA=%s AND TABLE_TYPE='BASE TABLE' "
+            "AND TABLE_NAME LIKE '\\_\\_stage\\_%%' "
+            "AND CREATE_TIME IS NOT NULL AND CREATE_TIME < NOW() - INTERVAL %s SECOND",
+            (reads_schema, int(min_age_seconds)),
+        )
+        names = [str(row[0]) for row in cursor.fetchall()]
+        for name in names:
+            if not _STAGE_TABLE.fullmatch(name):
+                continue
+            try:
+                cursor.execute(f"DROP TABLE IF EXISTS {_qualified(reads_schema, name)}")
+                dropped.append(name)
+            except Exception:  # noqa: BLE001 - one stuck table must not stop the rest
+                continue
+    return {"status": "complete", "dropped": len(dropped)}
+
+
 class ReadModelRefresher:
     def __init__(self, config: Any, connector: Callable[..., Any] | None = None):
         self.config = config
@@ -2914,6 +2953,14 @@ class ReadModelRefresher:
                         cursor.execute(f"DROP TABLE IF EXISTS {target}")
                         cursor.execute(f"CREATE TABLE {target} LIKE {stage}")
                         cursor.execute(f"INSERT INTO {target} SELECT * FROM {stage}")
+                        cursor.execute(f"DROP TABLE {stage}")
+                    else:
+                        # Publish by copy into the existing target in one
+                        # transaction; the stage was otherwise left behind.
+                        cursor.execute("START TRANSACTION")
+                        cursor.execute(f"DELETE FROM {target}")
+                        cursor.execute(f"INSERT INTO {target} SELECT * FROM {stage}")
+                        cursor.execute("COMMIT")
                         cursor.execute(f"DROP TABLE {stage}")
 
                 watermark = None

@@ -142,9 +142,10 @@ if __name__ == "__main__":
     # Same scheduler as production: no cron, the ticker runs schedules.yaml
     # every TICK_INTERVAL_SECONDS. Started after the env load above so it
     # inherits the DB and PHP worker settings. Single-instance via ticker.pid.
-    from app.ticker_launcher import start_ticker
+    from app.ticker_launcher import install_keepalive, start_ticker
 
     start_ticker("local_run")
+    install_keepalive(app)
 
     host = os.environ.get("KINGSWAY_AI_DEV_HOST", "127.0.0.1")
     port = int(os.environ.get("KINGSWAY_AI_DEV_PORT", "8077"))

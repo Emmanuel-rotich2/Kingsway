@@ -29,7 +29,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from app import create_app
-from app.ticker_launcher import start_ticker
+from app.ticker_launcher import install_keepalive, start_ticker
 
 application = create_app()
 
@@ -37,3 +37,8 @@ application = create_app()
 # removed: DirectAdmin mounts apps at the domain root, where Passenger never
 # sets it, so the ticker silently never started. TICKER_ENABLED is the switch.
 _ticker_process = start_ticker("passenger")
+
+# Keep the ticker alive: re-checked on requests, at most once a minute
+# (see install_keepalive). PHP's ReadsWatchdog sends /healthz when it sees
+# stale read copies, so this runs even when nobody uses the AI features.
+install_keepalive(application)

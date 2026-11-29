@@ -51,6 +51,9 @@ class AuthMiddleware
             'parent-portal/login',
             'parent-portal/login-otp-request',
             'parent-portal/login-otp-verify',
+            // First-time / forgotten household password by SMS code.
+            'parent-portal/portal-setup-request',
+            'parent-portal/portal-setup-complete',
             // Payment webhook endpoints (should be public for bank/M-Pesa callbacks)
             'payments/index',
             'payments/mpesa-b2c-callback',

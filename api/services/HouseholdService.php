@@ -292,6 +292,8 @@ final class HouseholdService
                         throw new RuntimeException('Set a temporary password of at least 8 characters; the family changes it at first sign-in.', 400);
                     }
                     $userId = $this->createAccount($householdId, $personId, $password);
+                    // a password the school typed is temporary
+                    $this->db->prepare('UPDATE users SET force_password_change = 1 WHERE id = ?')->execute([$userId]);
                     $password = '';
                 }
             }
@@ -482,8 +484,11 @@ final class HouseholdService
         $stmt = $this->db->prepare("SELECT user_id, portal_enabled, status FROM households WHERE id = ?");
         $stmt->execute([$hh]);
         $h = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
-        if (($h['status'] ?? '') !== 'active' || (int) ($h['portal_enabled'] ?? 0) !== 1 || (int) ($h['user_id'] ?? 0) <= 0) {
+        if (($h['status'] ?? '') !== 'active' || (int) ($h['portal_enabled'] ?? 0) !== 1) {
             return ['error' => 'not_enabled'];
+        }
+        if ((int) ($h['user_id'] ?? 0) <= 0) {
+            return ['error' => 'needs_setup'];
         }
         return ['user_id' => (int) $h['user_id'], 'household_id' => $hh, 'phone' => $canonical];
     }
@@ -732,6 +737,113 @@ final class HouseholdService
         return $rows;
     }
 
+    // =====================================================================
+    // First-time portal password (or forgotten password) by SMS code
+    // =====================================================================
+
+    public const SETUP_CODE_TTL_MINUTES = 10;
+    public const SETUP_CODES_PER_HOUR = 3;
+    public const SETUP_MAX_ATTEMPTS = 5;
+
+    /**
+     * Send a code to a phone on record for a family. The answer never says
+     * whether the number is on record (it could be anyone's number).
+     *
+     * @param callable(string $phone, string $code): bool $send
+     * @return array{sent:bool}
+     */
+    public function requestPortalSetup(string $phoneInput, callable $send): array
+    {
+        $phone = PhoneNumberNormalizer::normalize($phoneInput);
+        if ($phone === null || self::isPlaceholder($phone)) {
+            throw new RuntimeException('Enter the Kenyan mobile number the school has for you, e.g. 0712 345 678.', 400);
+        }
+        $households = [];
+        $holder = 0;
+        foreach ($this->parentsWithPhone($phone) as $pid) {
+            $hh = $this->householdOf($pid);
+            if ($hh > 0) {
+                $households[$hh] = $hh;
+                $holder = $holder ?: $pid;
+            }
+        }
+        if (count($households) !== 1) {
+            $this->journal('portal_setup_requested', ['phone' => self::mask($phone), 'result' => $households === [] ? 'not on record' : 'number in several families'], 'warning');
+            return ['sent' => false];
+        }
+        $hh = (int) array_key_first($households);
+        $h = $this->requireHousehold($hh);
+        if ((int) $h['portal_enabled'] !== 1) {
+            $this->journal('portal_setup_requested', ['phone' => self::mask($phone), 'household_id' => $hh, 'result' => 'portal turned off'], 'warning');
+            return ['sent' => false];
+        }
+        $recent = $this->db->prepare('SELECT COUNT(*) FROM household_activation_codes WHERE phone = ? AND created_at > ?');
+        $recent->execute([$phone, date('Y-m-d H:i:s', time() - 3600)]);
+        if ((int) $recent->fetchColumn() >= self::SETUP_CODES_PER_HOUR) {
+            throw new RuntimeException('Too many codes were sent to this number. Try again in an hour.', 429);
+        }
+        $code = (string) random_int(100000, 999999);
+        $this->db->prepare('UPDATE household_activation_codes SET used_at = ? WHERE phone = ? AND used_at IS NULL')->execute([date('Y-m-d H:i:s'), $phone]);
+        $this->db->prepare(
+            // created_at is written from the same (PHP) clock the hourly limit
+            // and the expiry are checked with; the database clock may be in
+            // another time zone.
+            'INSERT INTO household_activation_codes (household_id, parent_id, phone, code_hash, expires_at, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        )->execute([$hh, $holder, $phone, password_hash($code, PASSWORD_DEFAULT),
+            date('Y-m-d H:i:s', time() + 60 * self::SETUP_CODE_TTL_MINUTES), $_SERVER['REMOTE_ADDR'] ?? null, date('Y-m-d H:i:s')]);
+        $sent = $send($phone, $code);
+        $this->journal('portal_setup_requested', ['phone' => self::mask($phone), 'household_id' => $hh, 'parent_id' => $holder, 'result' => $sent ? 'code sent' : 'sms failed'], $sent ? 'info' : 'error');
+        if (!$sent) throw new RuntimeException('The code could not be sent just now. Try again in a few minutes.', 503);
+        return ['sent' => true];
+    }
+
+    /**
+     * Check the code and set the household password. A family without an
+     * account gets one now, held by the parent whose phone received the code.
+     */
+    public function completePortalSetup(string $phoneInput, string $code, string $password): array
+    {
+        $phone = PhoneNumberNormalizer::normalize($phoneInput);
+        $generic = 'That code is not right or has expired. Ask for a new one.';
+        if ($phone === null) throw new RuntimeException($generic, 400);
+        if (strlen($password) < 8) throw new RuntimeException('Choose a password of at least 8 characters.', 400);
+        $stmt = $this->db->prepare('SELECT * FROM household_activation_codes WHERE phone = ? AND used_at IS NULL AND expires_at > ? ORDER BY id DESC LIMIT 1');
+        $stmt->execute([$phone, date('Y-m-d H:i:s')]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || (int) $row['attempts'] >= self::SETUP_MAX_ATTEMPTS) throw new RuntimeException($generic, 400);
+        $this->db->prepare('UPDATE household_activation_codes SET attempts = attempts + 1 WHERE id = ?')->execute([(int) $row['id']]);
+        if (!password_verify(trim($code), (string) $row['code_hash'])) {
+            $this->journal('portal_setup_failed', ['phone' => self::mask($phone), 'household_id' => (int) $row['household_id']], 'warning');
+            throw new RuntimeException($generic, 400);
+        }
+        $hh = (int) $row['household_id'];
+        $parentId = (int) $row['parent_id'];
+        if ($this->householdOf($parentId) !== $hh) throw new RuntimeException('Your family details changed. Ask for a new code.', 409);
+
+        return $this->tx(function () use ($row, $hh, $parentId, $password, $phone) {
+            $h = $this->requireHousehold($hh);
+            if ((int) $h['portal_enabled'] !== 1) throw new RuntimeException('Parent portal access is turned off for your family. Contact the school office.', 403);
+            $userId = (int) ($h['user_id'] ?? 0);
+            if ($userId <= 0) {
+                $personId = $this->personOf($parentId);
+                $existing = $this->db->prepare('SELECT id FROM users WHERE person_id = ? AND deleted_at IS NULL LIMIT 1');
+                $existing->execute([$personId]);
+                $userId = (int) ($existing->fetchColumn() ?: 0);
+                if ($userId > 0) {
+                    $this->ensureParentRole($userId);
+                } else {
+                    $userId = $this->createAccount($hh, $personId, $password);
+                }
+                $this->db->prepare('UPDATE households SET user_id = ? WHERE id = ?')->execute([$userId, $hh]);
+            }
+            $this->db->prepare("UPDATE users SET password_hash = ?, force_password_change = 0, password_changed_at = ?, status = 'active', failed_login_attempts = 0 WHERE id = ?")
+                ->execute([password_hash($password, PASSWORD_DEFAULT), date('Y-m-d H:i:s'), $userId]);
+            $this->db->prepare('UPDATE household_activation_codes SET used_at = ? WHERE id = ?')->execute([date('Y-m-d H:i:s'), (int) $row['id']]);
+            $this->journal('portal_setup_completed', ['household_id' => $hh, 'parent_id' => $parentId, 'user_id' => $userId, 'phone' => self::mask($phone)]);
+            return ['ok' => true, 'household_name' => $this->householdNames([$hh])[$hh] ?? ''];
+        });
+    }
+
     /** True when $userId is a household account whose portal access is turned off. */
     public function portalTurnedOff(int $userId): bool
     {
@@ -849,7 +961,7 @@ final class HouseholdService
 
     private function insertHousehold(string $name, bool $managed, ?int $actor): int
     {
-        $this->db->prepare("INSERT INTO households (name, status, managed, portal_enabled, created_by) VALUES (?, 'active', ?, 0, ?)")
+        $this->db->prepare("INSERT INTO households (name, status, managed, portal_enabled, created_by) VALUES (?, 'active', ?, 1, ?)")
             ->execute([$name, $managed ? 1 : 0, $actor]);
         return (int) $this->db->lastInsertId();
     }
@@ -1017,7 +1129,7 @@ final class HouseholdService
         $this->db->prepare(
             "INSERT INTO users (username, password_hash, person_id, status, force_password_change, is_test_user, account_type, data_scope,
                                 two_factor_enabled, two_factor_method, created_at, updated_at)
-             VALUES (?, ?, ?, 'active', 1, 0, 'real', 'live', 1, 'sms', NOW(), NOW())"
+             VALUES (?, ?, ?, 'active', 0, 0, 'real', 'live', 1, 'sms', NOW(), NOW())"
         )->execute([$username, password_hash($password, PASSWORD_DEFAULT), $personId]);
         $userId = (int) $this->db->lastInsertId();
         $this->ensureParentRole($userId);

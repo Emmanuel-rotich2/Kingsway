@@ -13,7 +13,7 @@ const KingswayDB = (function() {
   // are integers: 10.1 and 10.2 both opened as 10, so stores added under a
   // fractional bump never got created ("One of the specified object stores
   // was not found"). initialize() also repairs a database missing a store.
-  const DB_VERSION = 11;
+  const DB_VERSION = 12;
 
   let db = null;
 
@@ -219,6 +219,17 @@ const KingswayDB = (function() {
         { name: "cached_at", keyPath: "cached_at", unique: false },
         { name: "expires_at", keyPath: "expires_at", unique: false },
         { name: "role_id", keyPath: "role_id", unique: false },
+      ],
+    },
+
+    // Workspace AI briefing snapshot (app_shell_ui.js, DataStore storeName).
+    // It was never declared, so every read failed with NotFoundError.
+    ai_workspace_cache: {
+      keyPath: "id",
+      indexes: [
+        { name: "user_id", keyPath: "user_id", unique: false },
+        { name: "cached_at", keyPath: "cached_at", unique: false },
+        { name: "expires_at", keyPath: "expires_at", unique: false },
       ],
     },
 

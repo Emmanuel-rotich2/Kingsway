@@ -201,6 +201,79 @@
     (document.getElementById('loginEmail') || {}).focus && document.getElementById('loginEmail').focus();
   }
 
+  /* ── First time here / forgot password: SMS code, then the family password ── */
+  /** Kenyan mobile in canonical form: 2547XXXXXXXX or 2541XXXXXXXX (Airtel 01...). */
+  function kenyanPhone(value) {
+    var d = String(value || '').replace(/\D+/g, '');
+    if (d.length === 10 && d.charAt(0) === '0') d = '254' + d.substr(1);
+    else if (d.length === 9 && (d.charAt(0) === '7' || d.charAt(0) === '1')) d = '254' + d;
+    return /^254[17]\d{8}$/.test(d) ? d : '';
+  }
+
+  function setupMsg(id, text, kind) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.className = 'alert alert-' + kind;
+    el.textContent = text;
+  }
+
+  function showSetup(on) {
+    setView('tab-email', !on);
+    setView('tab-setup', on);
+    if (on) {
+      setView('setup-step-1', true);
+      setView('setup-step-2', false);
+      var typed = val('loginEmail');
+      if (typed && kenyanPhone(typed)) document.getElementById('setupPhone').value = typed;
+    }
+  }
+
+  function sendSetupCode() {
+    var phone = kenyanPhone(val('setupPhone'));
+    if (!phone) {
+      setupMsg('setupRequestMsg', 'Enter a Kenyan mobile number, e.g. 0712 345 678.', 'warning');
+      return;
+    }
+    var btn = document.getElementById('btnSetupSend');
+    btn.disabled = true;
+    P.apiFetch('/portal-setup-request', 'POST', { phone: phone })
+      .then(function (resp) {
+        setupMsg('setupRequestMsg', (resp && resp.message) || 'If this number is on record for a family, a code has been sent to it by SMS.', 'info');
+        setView('setup-step-2', true);
+        document.getElementById('setupCode').focus();
+      })
+      .catch(function (err) {
+        setupMsg('setupRequestMsg', (err && err.message) || 'The code could not be sent just now.', 'danger');
+      })
+      .finally(function () { btn.disabled = false; });
+  }
+
+  function saveSetupPassword() {
+    var phone = kenyanPhone(val('setupPhone'));
+    var code = val('setupCode');
+    var pwd = document.getElementById('setupPassword').value;
+    var pwd2 = document.getElementById('setupPassword2').value;
+    if (!/^\d{6}$/.test(code)) { setupMsg('setupCompleteMsg', 'Enter the 6-digit code from the SMS.', 'warning'); return; }
+    if (pwd.length < 8) { setupMsg('setupCompleteMsg', 'Choose a password of at least 8 characters.', 'warning'); return; }
+    if (pwd !== pwd2) { setupMsg('setupCompleteMsg', 'The two passwords are not the same.', 'warning'); return; }
+    var btn = document.getElementById('btnSetupSave');
+    btn.disabled = true;
+    P.apiFetch('/portal-setup-complete', 'POST', { phone: phone, code: code, password: pwd })
+      .then(function () {
+        showSetup(false);
+        document.getElementById('loginEmail').value = phone;
+        document.getElementById('loginPassword').value = '';
+        var errEl = document.getElementById('loginError');
+        errEl.className = 'alert alert-success';
+        errEl.textContent = 'Your password is set. Sign in with your phone number and the new password.';
+        document.getElementById('loginPassword').focus();
+      })
+      .catch(function (err) {
+        setupMsg('setupCompleteMsg', (err && err.message) || 'The password could not be set.', 'danger');
+      })
+      .finally(function () { btn.disabled = false; });
+  }
+
   function init() {
     if (window.FAMILY_STAFF_MODE && window.AuthContext && typeof window.AuthContext.ready === 'function') {
       window.AuthContext.ready().then(function () {
@@ -236,6 +309,14 @@
     if (verifyBtn) verifyBtn.addEventListener('click', verifyOTP);
     var resendBtn = document.getElementById('btnResendOtp');
     if (resendBtn) resendBtn.addEventListener('click', resetOtp);
+    var setupBtn = document.getElementById('btnPortalSetup');
+    if (setupBtn) setupBtn.addEventListener('click', function () { showSetup(true); });
+    var setupBack = document.getElementById('btnSetupBack');
+    if (setupBack) setupBack.addEventListener('click', function () { showSetup(false); });
+    var setupSend = document.getElementById('btnSetupSend');
+    if (setupSend) setupSend.addEventListener('click', sendSetupCode);
+    var setupSave = document.getElementById('btnSetupSave');
+    if (setupSave) setupSave.addEventListener('click', saveSetupPassword);
   }
 
   if (document.readyState === 'loading') {

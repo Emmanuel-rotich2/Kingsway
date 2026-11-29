@@ -1894,8 +1894,12 @@ class UsersAPI extends BaseAPI
                 return ['success' => false, 'error' => 'This number is on record for more than one family. Contact the school office to correct your family details.'];
             }
             if (($household['error'] ?? '') === 'not_enabled') {
-                $this->recordAuthenticationAttempt($username, null, 'failed', 'household_portal_not_enabled');
-                return ['success' => false, 'error' => 'Parent portal access is not set up for your family yet. Contact the school office.'];
+                $this->recordAuthenticationAttempt($username, null, 'failed', 'household_portal_turned_off');
+                return ['success' => false, 'error' => 'Parent portal access is turned off for your family. Contact the school office.'];
+            }
+            if (($household['error'] ?? '') === 'needs_setup') {
+                $this->recordAuthenticationAttempt($username, null, 'failed', 'household_portal_needs_setup');
+                return ['success' => false, 'error' => 'Your family has not set a portal password yet. Choose "First time here or forgot your password?" to get a code by SMS.'];
             }
             if (!empty($household['user_id'])) {
                 $stmt = $this->db->prepare($lookupSelect . ' WHERE u.id = ?');
