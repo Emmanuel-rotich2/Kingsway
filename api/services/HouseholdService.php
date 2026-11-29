@@ -60,17 +60,77 @@ final class HouseholdService
     public function afterLinkCreated(int $parentId, int $studentId): void
     {
         $this->quietly('after_link_created', ['parent_id' => $parentId, 'student_id' => $studentId], function () use ($parentId, $studentId) {
+            // One household = one family: a phone belongs to one household, and
+            // two parents of one learner are one household. Every parent of the
+            // household sees (and can pay for) every learner of it; the parent
+            // entered for the learner stays its primary contact (the record of
+            // who brought the child). The school administrator rearranges
+            // households in Family Groups.
             $hh = $this->ensureHousehold($parentId);
-            $this->addLearnerRow($hh, $studentId, null);
+            $current = $this->householdOfLearner($studentId);
+            if ($current > 0 && $current !== $hh) {
+                // The learner's other parent is in another household: both are
+                // this learner's parents, so it is one family, unless the
+                // school arranged either household by hand.
+                if (!$this->isManaged($current) && !$this->isManaged($hh)) {
+                    $this->mergeRows($current, $hh, null);
+                    $this->journal('household_auto_grouped', ['parent_id' => $parentId, 'household_id' => $current, 'reason' => 'second parent of a learner']);
+                } else {
+                    $this->journal('household_auto_group_skipped', ['parent_id' => $parentId, 'student_id' => $studentId, 'reason' => 'learner stays in its arranged household', 'household_id' => $current], 'warning');
+                }
+            } elseif ($current === 0) {
+                $this->addLearnerRow($hh, $studentId, null);
+            }
             $this->autoGroup($parentId);
             $this->linkMembers($this->householdOf($parentId));
         });
+    }
+
+    /**
+     * A learner admitted from an application joins the family the
+     * application belongs to: the household recorded on the application (an
+     * existing family applying through the parent portal, or the family name
+     * quoted), else the applying parent's household. Every parent of that
+     * family then sees and can pay for the learner. Never throws.
+     */
+    public function placeAdmittedLearner(int $studentId, ?int $parentId, ?int $householdId): void
+    {
+        $this->quietly('place_admitted_learner', ['student_id' => $studentId, 'household_id' => $householdId], function () use ($studentId, $parentId, $householdId) {
+            if ($householdId !== null && $householdId > 0 && $this->householdExists($householdId)) {
+                $this->addLearnerRow($householdId, $studentId, null);
+                $this->linkMembers($householdId);
+                $this->journal('household_learner_admitted', ['household_id' => $householdId, 'student_id' => $studentId]);
+                return;
+            }
+            if ($parentId !== null && $parentId > 0) {
+                $this->afterLinkCreated($parentId, $studentId);
+            }
+        });
+    }
+
+    /** The household whose unique name is quoted (Doe001), or 0. */
+    public function householdIdByName(string $name): int
+    {
+        $name = trim($name);
+        if ($name === '') return 0;
+        $stmt = $this->db->prepare("SELECT id FROM households WHERE name = ? AND status = 'active' LIMIT 1");
+        $stmt->execute([$name]);
+        return (int) ($stmt->fetchColumn() ?: 0);
+    }
+
+    private function householdExists(int $householdId): bool
+    {
+        $stmt = $this->db->prepare("SELECT 1 FROM households WHERE id = ? AND status = 'active'");
+        $stmt->execute([$householdId]);
+        return $stmt->fetchColumn() !== false;
     }
 
     /** A parent's phone numbers changed: they may belong to a household. */
     public function afterPhoneChanged(int $parentId): void
     {
         $this->quietly('after_phone_changed', ['parent_id' => $parentId], function () use ($parentId) {
+            // Same rule as afterLinkCreated: one phone = one household, and
+            // every parent of it sees every learner of it.
             $this->ensureHousehold($parentId);
             $this->autoGroup($parentId);
             $this->linkMembers($this->householdOf($parentId));
@@ -160,6 +220,7 @@ final class HouseholdService
     public function create(string $name, array $parentIds, array $studentIds, int $actor): array
     {
         $name = $this->cleanName($name);
+        $this->assertNameFree($name);
         $parentIds = array_values(array_unique(array_filter(array_map('intval', $parentIds))));
         if ($parentIds === []) throw new RuntimeException('Add at least one parent to the household.', 400);
         return $this->tx(function () use ($name, $parentIds, $studentIds, $actor) {
@@ -179,7 +240,9 @@ final class HouseholdService
     public function rename(int $householdId, string $name, int $actor): array
     {
         $this->requireHousehold($householdId);
-        $this->db->prepare('UPDATE households SET name = ?, managed = 1 WHERE id = ?')->execute([$this->cleanName($name), $householdId]);
+        $name = $this->cleanName($name);
+        $this->assertNameFree($name, $householdId);
+        $this->db->prepare('UPDATE households SET name = ?, managed = 1 WHERE id = ?')->execute([$name, $householdId]);
         $this->journal('household_renamed', ['household_id' => $householdId, 'by' => $actor]);
         return $this->detail($householdId);
     }
@@ -920,7 +983,7 @@ final class HouseholdService
         $stmt = $this->db->prepare('SELECT student_id FROM student_parents WHERE parent_id = ?');
         $stmt->execute([$parentId]);
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $sid) {
-            $this->addLearnerRow($hh, (int) $sid, null);
+            $this->addLearnerRow($hh, (int) $sid, null, false);
         }
         return $hh;
     }
@@ -1037,13 +1100,31 @@ final class HouseholdService
         $this->journal('household_account_moved', ['from_household' => $householdId, 'to_household' => $newHh, 'user_id' => $userId], 'warning');
     }
 
-    private function addLearnerRow(int $householdId, int $studentId, ?int $actor): void
+    /**
+     * A learner belongs to exactly one household (unique student_id).
+     * $move = true (school administrator assigning, households merging): the
+     * learner moves here from any other household. $move = false (automatic
+     * placement): a learner already in a household stays there.
+     */
+    private function addLearnerRow(int $householdId, int $studentId, ?int $actor, bool $move = true): void
     {
-        $stmt = $this->db->prepare('SELECT 1 FROM household_learners WHERE household_id = ? AND student_id = ?');
-        $stmt->execute([$householdId, $studentId]);
-        if ($stmt->fetchColumn() !== false) return;
+        $current = $this->householdOfLearner($studentId);
+        if ($current === $householdId) return;
+        if ($current > 0) {
+            if (!$move) return;
+            $this->db->prepare('UPDATE household_learners SET household_id = ?, placed_by = ? WHERE student_id = ?')
+                ->execute([$householdId, $actor, $studentId]);
+            return;
+        }
         $this->db->prepare('INSERT INTO household_learners (household_id, student_id, placed_by) VALUES (?, ?, ?)')
             ->execute([$householdId, $studentId, $actor]);
+    }
+
+    private function householdOfLearner(int $studentId): int
+    {
+        $stmt = $this->db->prepare('SELECT household_id FROM household_learners WHERE student_id = ? ORDER BY household_id LIMIT 1');
+        $stmt->execute([$studentId]);
+        return (int) ($stmt->fetchColumn() ?: 0);
     }
 
     private function markManaged(array $householdIds): void
@@ -1193,7 +1274,11 @@ final class HouseholdService
                 'id' => $id,
                 'name' => (string) $r['name'],
                 'managed' => (int) $r['managed'] === 1,
-                'portal_enabled' => (int) $r['portal_enabled'] === 1 && $user !== null,
+                // Access switch as stored. A family with access on but no
+                // account yet sets its password at first sign-in (SMS code),
+                // so "no account" is not "off".
+                'portal_enabled' => (int) $r['portal_enabled'] === 1,
+                'has_account' => $user !== null,
                 'account_username' => $user['username'] ?? null,
                 'account_person_id' => $user ? (int) $user['person_id'] : null,
                 'updated_at' => $r['updated_at'] ?? null,
@@ -1409,12 +1494,58 @@ final class HouseholdService
 
     private function defaultName(int $parentId): string
     {
-        $stmt = $this->db->prepare('SELECT first_name, last_name FROM persons WHERE id = ?');
-        $stmt->execute([$this->personOf($parentId)]);
-        $p = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
-        $base = trim((string) ($p['last_name'] ?? '')) ?: trim((string) ($p['first_name'] ?? '')) ?: 'Unnamed';
-        return $base . ' family';
+        return $this->uniqueName($this->nameForParents([$parentId]));
     }
+
+    /**
+     * The family's surname: the surname of its first parent (lowest id), or
+     * the first name when there is no surname, letters only ("Doe").
+     *
+     * @param list<int> $parentIds
+     */
+    private function nameForParents(array $parentIds): string
+    {
+        $parentIds = array_values(array_unique(array_map('intval', $parentIds)));
+        sort($parentIds);
+        $base = '';
+        if ($parentIds !== []) {
+            $stmt = $this->db->prepare('SELECT TRIM(COALESCE(p.last_name, \'\')) AS last_name, TRIM(COALESCE(p.first_name, \'\')) AS first_name
+                                          FROM parents pa JOIN persons p ON p.id = pa.person_id WHERE pa.id = ?');
+            $stmt->execute([$parentIds[0]]);
+            $r = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $base = preg_replace('/[^A-Za-z]+/', '', (string) ($r['last_name'] ?? '')) ?: preg_replace('/[^A-Za-z]+/', '', (string) ($r['first_name'] ?? '')) ?: '';
+        }
+        if ($base === '') $base = 'Family';
+        return ucfirst(strtolower(mb_substr($base, 0, 60)));
+    }
+
+    /**
+     * The family's name is its unique identifier: surname + a 3-digit number,
+     * the next free one for that surname (Doe001, Doe002, ...). Numbers are
+     * never reused and a name never changes, so it can be quoted at a new
+     * admission to put the application in the family.
+     */
+    private function uniqueName(string $base, int $exceptId = 0): string
+    {
+        $stmt = $this->db->prepare('SELECT name FROM households WHERE name LIKE ? AND id <> ?');
+        $stmt->execute([$base . '%', $exceptId]);
+        $max = 0;
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $name) {
+            if (preg_match('/^' . preg_quote($base, '/') . '(\d{3,})$/i', (string) $name, $m)) $max = max($max, (int) $m[1]);
+        }
+        return $base . str_pad((string) ($max + 1), 3, '0', STR_PAD_LEFT);
+    }
+
+    /** A name the school types must not belong to another family. */
+    private function assertNameFree(string $name, int $exceptId = 0): void
+    {
+        $stmt = $this->db->prepare('SELECT 1 FROM households WHERE name = ? AND id <> ? LIMIT 1');
+        $stmt->execute([$name, $exceptId]);
+        if ($stmt->fetchColumn() !== false) {
+            throw new RuntimeException('Another family already has the name "' . $name . '". Choose a different name.', 409);
+        }
+    }
+
 
     private function cleanName(string $name): string
     {

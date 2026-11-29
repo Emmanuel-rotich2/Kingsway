@@ -404,6 +404,22 @@ class FamilyGroupsManager
      */
     public function createParent(array $data): array
     {
+        // One person is one parent record: refuse a second record for a parent
+        // already on file (same phone and the same or a misspelled name, or
+        // the same email) and point to the existing one instead.
+        $existing = (new \App\API\Services\ParentIdentityService($this->pdo))->find(
+            [$data['phone_1'] ?? null, $data['phone_2'] ?? null],
+            (string) ($data['first_name'] ?? ''),
+            (string) ($data['last_name'] ?? ''),
+            $data['email'] ?? null
+        );
+        if ($existing !== null) {
+            return [
+                'success' => false,
+                'message' => 'This parent is already on record. Open the existing parent instead of creating a second one.',
+                'data' => ['id' => $existing, 'existing_parent_id' => $existing],
+            ];
+        }
         try {
             $this->pdo->beginTransaction();
 
