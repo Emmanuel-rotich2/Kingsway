@@ -426,7 +426,9 @@ class PaymentRoutingService
             // student_parents is a 4NF junction table with a composite key;
             // there is intentionally no surrogate id column to order by.
             $p=$this->db->prepare('SELECT parent_id FROM student_parents WHERE student_id=? ORDER BY is_primary_contact DESC,parent_id ASC LIMIT 1'); $p->execute([$studentId]); $parent=$p->fetchColumn() ?: null;
-            $sp=$this->db->prepare('CALL sp_process_student_payment(?,?,?,?,?,?,?,?,?)'); $sp->execute([$studentId,$parent,$amount,in_array(ProviderCodes::canonical($provider),['safaricom_daraja','payhero'],true)?'mpesa':'bank_transfer',$reference,$receiptNo,1,date('Y-m-d H:i:s'),'Provider transaction '.$providerTransactionId.' confirmed; routed incoming payment: '.json_encode($payload)]); $sp->closeCursor();
+            // A KCB M-Pesa Express prompt is M-Pesa money on a bank provider.
+            $method=in_array($this->extract($payload,['payment_method']),['mpesa','bank_transfer'],true) ? $this->extract($payload,['payment_method']) : (in_array(ProviderCodes::canonical($provider),['safaricom_daraja','payhero'],true)?'mpesa':'bank_transfer');
+            $sp=$this->db->prepare('CALL sp_process_student_payment(?,?,?,?,?,?,?,?,?)'); $sp->execute([$studentId,$parent,$amount,$method,$reference,$receiptNo,1,date('Y-m-d H:i:s'),'Provider transaction '.$providerTransactionId.' confirmed; routed incoming payment: '.json_encode($payload)]); $sp->closeCursor();
             $find=$this->db->prepare('SELECT id FROM payments WHERE receipt_no=? ORDER BY id DESC LIMIT 1'); $find->execute([$receiptNo]); $paymentId=(int)$find->fetchColumn();
             if (!$paymentId) throw new RuntimeException('Fee payment procedure did not create a payment record.');
             $this->db->prepare('UPDATE payments SET financial_account_id=?,payment_purpose=? WHERE id=?')->execute([$financialAccountId,'fees',$paymentId]);

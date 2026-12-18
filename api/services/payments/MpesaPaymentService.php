@@ -33,9 +33,20 @@ use function App\API\Includes\formatResponse;
  * All HTTP goes through MpesaApiClient (shared token cache). Database access
  * is lazy so pure-API callers (e.g. the CLI sandbox harness) never require a
  * live PDO connection just to talk to M-Pesa.
+ *
+ * The STK pipeline (pending row, callback, ledger posting, receipt) also
+ * serves KCB Buni M-Pesa Express, the fallback prompt rail: its result
+ * callback is the same Body.stkCallback envelope.
  */
 class MpesaPaymentService
 {
+    /**
+     * Placeholder mpesa_code of a KCB Buni prompt until its receipt arrives.
+     * It is how the sweep and the status poll know not to ask Daraja about a
+     * checkout Daraja never issued.
+     */
+    public const KCB_STK_CODE_PREFIX = 'KCBSTK-';
+
     /** @var PDO|null Lazily-initialised live schema connection. */
     private $db;
 
@@ -188,7 +199,8 @@ class MpesaPaymentService
                 'PartyB'            => $this->client->getShortcode($shortcode),
                 'PhoneNumber'       => $phone,
                 'CallBackURL'       => $this->callbackUrl('/api/payments/mpesa-stk-callback'),
-                'AccountReference'  => $canonicalReference,
+                // The parent's own spelling (T-ADM0001), not the internal TRN- alias.
+                'AccountReference'  => preg_match('/^T-/i', $rawReference) ? strtoupper($rawReference) : $canonicalReference,
                 'TransactionDesc'   => $description,
             ];
 
@@ -221,11 +233,11 @@ class MpesaPaymentService
      * No M-Pesa receipt exists yet, so a placeholder code is used and later
      * replaced by the real MpesaReceiptNumber when the callback/query lands.
      */
-    private function logStkRequest($studentId, string $admissionNumber, string $phone, float $amount, array $request, array $response, int $financialAccountId): void
+    private function logStkRequest($studentId, string $admissionNumber, string $phone, float $amount, array $request, array $response, int $financialAccountId, string $codePrefix = 'STK-'): void
     {
         try {
             $checkoutId = $response['CheckoutRequestID'] ?? null;
-            $code = 'STK-' . ($checkoutId ?: bin2hex(random_bytes(8)));
+            $code = $codePrefix . ($checkoutId ?: bin2hex(random_bytes(8)));
             $stmt = $this->getDb()->prepare(
                 "INSERT INTO mpesa_transactions
                     (mpesa_code, student_id, amount, transaction_date, phone_number,
@@ -252,6 +264,78 @@ class MpesaPaymentService
         }
     }
 
+    /**
+     * Record a prompt KCB Buni accepted, so its result callback credits the
+     * learner through the same pipeline as a Daraja prompt.
+     *
+     * @param string $collectionAccount the KCB route's account_identifier, which
+     *                                  routeIncoming() matches the payment on
+     */
+    public function recordKcbStkRequest(string $reference, string $phone, float $amount, string $checkoutRequestId, string $collectionAccount, int $financialAccountId, array $providerResult): void
+    {
+        $checkoutRequestId = trim($checkoutRequestId);
+        if ($checkoutRequestId === '') {
+            return;
+        }
+        $studentId = null;
+        try {
+            $student = $this->getDb()->prepare('SELECT id FROM students WHERE admission_no = ? LIMIT 1');
+            $student->execute([$reference]);
+            $studentId = (int) $student->fetchColumn() ?: null;
+        } catch (\Throwable $e) {
+            // Transport intents set the learner on this row themselves.
+        }
+        $this->logStkRequest(
+            $studentId,
+            $reference,
+            $phone,
+            $amount,
+            ['BusinessShortCode' => $collectionAccount, 'provider' => 'kcb_buni', 'invoiceNumber' => $reference],
+            ['CheckoutRequestID' => $checkoutRequestId] + $providerResult,
+            $financialAccountId,
+            self::KCB_STK_CODE_PREFIX
+        );
+    }
+
+    /** Whether a checkout was issued by KCB Buni M-Pesa Express (null: unknown checkout). */
+    public function stkCheckoutProvider(string $checkoutRequestId): ?string
+    {
+        $stmt = $this->getDb()->prepare('SELECT mpesa_code, raw_callback FROM mpesa_transactions WHERE checkout_request_id = ? LIMIT 1');
+        $stmt->execute([$checkoutRequestId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return null;
+        }
+        if (str_starts_with((string) $row['mpesa_code'], self::KCB_STK_CODE_PREFIX)) {
+            return 'kcb_buni';
+        }
+        $raw = json_decode((string) ($row['raw_callback'] ?? ''), true);
+        return is_array($raw) && ($raw['provider'] ?? '') === 'kcb_buni' ? 'kcb_buni' : 'safaricom_daraja';
+    }
+
+    /**
+     * Status of a KCB prompt from its own row: this system has no KCB status
+     * query, so the result callback is the only source. Shaped like a Daraja
+     * STK Query answer so pollers and describeStkOutcome() read it unchanged.
+     */
+    private function localKcbStkStatus(string $checkoutRequestId): array
+    {
+        $stmt = $this->getDb()->prepare('SELECT status, webhook_data FROM mpesa_transactions WHERE checkout_request_id = ? LIMIT 1');
+        $stmt->execute([$checkoutRequestId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $status = strtolower((string) ($row['status'] ?? ''));
+        if (in_array($status, ['processed', 'reconciled'], true)) {
+            return ['CheckoutRequestID' => $checkoutRequestId, 'ResultCode' => '0', 'ResultDesc' => 'The service request is processed successfully.'];
+        }
+        if ($status === 'failed') {
+            $hook = json_decode((string) ($row['webhook_data'] ?? ''), true);
+            $stk = is_array($hook) ? ($hook['Body']['stkCallback'] ?? $hook['stkCallback'] ?? []) : [];
+            $code = (string) ($stk['ResultCode'] ?? '1');
+            return ['CheckoutRequestID' => $checkoutRequestId, 'ResultCode' => $code === '0' ? '1' : $code, 'ResultDesc' => (string) ($stk['ResultDesc'] ?? 'The payment was not completed.')];
+        }
+        return ['CheckoutRequestID' => $checkoutRequestId, 'ResultCode' => '', 'ResultDesc' => 'The transaction is being processed'];
+    }
+
     // =========================================================================
     // STK QUERY
     // =========================================================================
@@ -268,6 +352,10 @@ class MpesaPaymentService
         try {
             if (!$checkoutRequestId) {
                 return $this->respond(false, null, 'CheckoutRequestID is required');
+            }
+
+            if ($this->stkCheckoutProvider((string) $checkoutRequestId) === 'kcb_buni') {
+                return $this->respond(true, $this->localKcbStkStatus((string) $checkoutRequestId), 'STK status retrieved', 200);
             }
 
             // Resolve the shortcode from the original STK request
@@ -312,11 +400,13 @@ class MpesaPaymentService
     }
 
     /**
-     * Promote a pending STK_PUSH mpesa_transaction to processed once Safaricom
-     * confirms ResultCode 0 (via callback or query).
+     * Promote a pending STK_PUSH mpesa_transaction to processed once the
+     * provider confirms ResultCode 0 (via callback or query). $providerCode is
+     * the rail that issued the prompt: safaricom_daraja or kcb_buni.
      */
-    private function recordStkSuccess(string $checkoutRequestId, array $callback): bool
+    private function recordStkSuccess(string $checkoutRequestId, array $callback, string $providerCode = 'safaricom_daraja'): bool
     {
+        $isKcb = $providerCode === 'kcb_buni';
         // Use a connection-scoped advisory lock instead of a status flag: the
         // status enum has no "processing" value, and the downstream services
         // own their own transactions. The lock prevents two callbacks for the
@@ -444,11 +534,12 @@ class MpesaPaymentService
             if (!$handledAsAdmission && $billRef !== '' && !preg_match('/^(T|TRN|U|UC|UNIFORM)-/i', $billRef)) {
                 try {
                     (new PaymentRoutingService($this->getDb()))->routeIncoming(
-                        'safaricom_daraja',
+                        $isKcb ? 'kcb_buni' : 'safaricom_daraja',
                         [
                             'BusinessShortCode' => $row['collection_account_identifier'] ?? null,
                             'BillRefNumber' => $billRef,
-                            'channel' => 'safaricom_stk',
+                            'channel' => $isKcb ? 'kcb_buni_ipn' : 'safaricom_stk',
+                            'payment_method' => 'mpesa',
                             // The number that actually paid. Discarding this is
                             // what sent fee receipts to the registered guardian
                             // instead of the payer, so a parent who paid from a
@@ -473,14 +564,15 @@ class MpesaPaymentService
                     (new UniformPaymentService($this->getDb()))->reconcileReference(
                         $billRef,
                         (float) ($amount ?: 0),
-                        'safaricom_daraja',
+                        $isKcb ? 'kcb_buni' : 'safaricom_daraja',
                         $mpesaReceipt ?: $checkoutRequestId
                     );
                 } else {
                     (new TransportPaymentService($this->getDb()))->reconcileDaraja(
                         $checkoutRequestId,
                         $mpesaReceipt ?: $checkoutRequestId,
-                        (float) ($amount ?: 0)
+                        (float) ($amount ?: 0),
+                        $isKcb ? 'kcb_buni' : 'mpesa_daraja'
                     );
                 }
             }
@@ -504,7 +596,8 @@ class MpesaPaymentService
                 'phone'   => $phone,
                 'amount'  => $amount,
                 'normalized_reference' => $normalizedBillRef,
-                'raw'     => json_encode($callback),
+                // The receipt replaces the KCBSTK- code, so the rail is kept here.
+                'raw'     => json_encode($isKcb ? ['provider' => 'kcb_buni'] + $callback : $callback),
                 'webhook' => json_encode($callback),
                 'id'      => $row['id'],
             ]);
@@ -512,7 +605,7 @@ class MpesaPaymentService
             // Sent after fee routing so the quoted term/annual balances are
             // post-payment. The notifier de-duplicates against the SMS already
             // queued by routeIncoming for fee payments.
-            $this->sendPaymentConfirmationSms((int) $row['id']);
+            $this->sendPaymentConfirmationSms((int) $row['id'], $isKcb ? 'kcb_buni' : 'mpesa_daraja');
 
             return true;
         } catch (\Throwable $e) {
@@ -534,7 +627,7 @@ class MpesaPaymentService
      * (the payer phone is only a fallback) with term and annual balances read
      * after the payment was credited. Best-effort: failures are logged only.
      */
-    public function sendPaymentConfirmationSms(int $transactionId): void
+    public function sendPaymentConfirmationSms(int $transactionId, string $providerCode = 'mpesa_daraja'): void
     {
         try {
             $stmt = $this->getDb()->prepare(
@@ -552,7 +645,7 @@ class MpesaPaymentService
                 (int) ($row['student_id'] ?? 0),
                 (float) $row['amount'],
                 trim((string) ($row['bill_ref_number'] ?? '')),
-                'mpesa_daraja',
+                $providerCode,
                 trim((string) ($row['mpesa_code'] ?? '')),
                 (string) ($row['phone_number'] ?? '')
             );
@@ -569,8 +662,9 @@ class MpesaPaymentService
      * Process an STK Push callback (Body.stkCallback). Used by the
      * /api/payments/mpesa-stk-callback webhook endpoint.
      */
-    public function processCallback($callbackData)
+    public function processCallback($callbackData, string $providerCode = 'safaricom_daraja')
     {
+        $source = $providerCode === 'kcb_buni' ? 'kcb_bank' : 'mpesa_stk';
         try {
             $body = $callbackData['Body'] ?? $callbackData;
             $stk = $body['stkCallback'] ?? null;
@@ -585,12 +679,24 @@ class MpesaPaymentService
                 return $this->respond(false, null, 'CheckoutRequestID is required');
             }
 
+            // KCB retries anything but a 200; a checkout this system never
+            // issued can never be completed, so it is recorded and acknowledged.
+            if ($providerCode === 'kcb_buni' && $this->stkCheckoutProvider($checkoutId) === null) {
+                $this->logWebhook($source, $callbackData, 'unmatched');
+                return $this->respond(true, [
+                    'checkout_request_id' => $checkoutId,
+                    'result_code' => $resultCode,
+                    'result_desc' => $resultDesc,
+                    'processed' => false,
+                ], 'Unknown CheckoutRequestID acknowledged');
+            }
+
             if ((string) $resultCode === '0') {
-                if (!$this->recordStkSuccess($checkoutId, $stk)) {
-                    $this->logWebhook('mpesa_stk', $callbackData, 'failed');
+                if (!$this->recordStkSuccess($checkoutId, $stk, $providerCode)) {
+                    $this->logWebhook($source, $callbackData, 'failed');
                     return $this->respond(false, null, 'STK callback could not be completed', 500);
                 }
-                $this->logWebhook('mpesa_stk', $callbackData, 'processed');
+                $this->logWebhook($source, $callbackData, 'processed');
             } else {
                 try {
                     $this->getDb()->prepare(
@@ -604,13 +710,14 @@ class MpesaPaymentService
                 } catch (Exception $e) {
                     \App\API\Services\Logger::legacyError('[MpesaPaymentService] failed-status update: ' . $e->getMessage());
                 }
-                $this->logWebhook('mpesa_stk', $callbackData, 'failed');
+                $this->logWebhook($source, $callbackData, 'failed');
             }
 
             return $this->respond(true, [
                 'checkout_request_id' => $checkoutId,
                 'result_code' => $resultCode,
                 'result_desc' => $resultDesc,
+                'processed' => (string) $resultCode === '0',
             ], 'STK callback processed');
         } catch (Exception $e) {
             \App\API\Services\Logger::legacyError('[MpesaPaymentService] processCallback error: ' . $e->getMessage());
@@ -688,6 +795,15 @@ class MpesaPaymentService
                 'student_id' => (int) $routingRow['student_id'],
                 'uniform_sale_id' => !empty($routingRow['uniform_sale_id']) ? (int) $routingRow['uniform_sale_id'] : null,
             ];
+        }
+
+        // T-<admission number> (normalised TRN-…) is the parent's transport reference.
+        if (preg_match('/^TRN-(.+)$/', $reference, $transport)) {
+            $student->execute(['raw_reference' => $transport[1], 'reference' => $transport[1]]);
+            $transportStudent = $student->fetch(PDO::FETCH_ASSOC);
+            if ($transportStudent) {
+                return ['type' => 'transport', 'student_id' => (int) $transportStudent['student_id'], 'uniform_sale_id' => null];
+            }
         }
 
         $application = $db->prepare(
@@ -1224,6 +1340,7 @@ class MpesaPaymentService
                     AND checkout_request_id <> ''
                     AND matching_status <> 'needs_review'
                     AND sweep_attempts < 12
+                    AND mpesa_code NOT LIKE 'KCBSTK-%'
                     AND created_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
                     AND (last_swept_at IS NULL
                          OR last_swept_at < DATE_SUB(NOW(), INTERVAL LEAST(5 * POW(2, sweep_attempts), 360) MINUTE))

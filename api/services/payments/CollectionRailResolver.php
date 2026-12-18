@@ -12,23 +12,24 @@ use Throwable;
  * Resolves the ordered list of online collection rails for a payment purpose.
  *
  * ARCHITECTURE (STK failover is per-purpose, not global):
- *   - fees,      transport: BUNI primary -> Daraja -> PayHero
+ *   - fees,      transport: Daraja primary -> BUNI -> PayHero
  *   - uniforms:              Daraja primary -> PayHero (no Buni uniforms route)
  *
- *   - fees / transport  = channel kcb_buni_ipn  (KCB Buni M-Pesa Express)
- *   - fallback STK      = channel safaricom_stk (Daraja LIPA_NA_MPESA_ONLINE)
+ *   - primary STK       = channel safaricom_stk (Daraja LIPA_NA_MPESA_ONLINE)
+ *   - fallback STK      = channel kcb_buni_ipn  (KCB Buni M-Pesa Express)
  *   - last resort       = channel payhero_stk   (PayHero aggregator)
  *   - Daraja C2B        = validation + confirmation (channel safaricom_c2b), separately
+ *   - bank channels (branch, agent, ATM, KCB app) = Buni validation + IPN, separately
  *
  * Gateways are rails, not account-bound: the receiving / settling accounts are
  * read from `payment_collection_routes` at transaction time.
  *
- * Fees and transport settle to KCB bank accounts, so KCB Buni is the primary
- * rail: it pushes the prompt against the school's own Safaricom shortcode and
- * settles into KCB directly, with no aggregator margin and no service-wallet
- * float to maintain. PayHero demotes to last resort because its bank channels
- * intermediate the collection: the fee is a service_charge debited from the
- * merchant wallet, and an unfunded (PENDING) wallet blocks the STK outright.
+ * Mobile money goes to Daraja first; KCB Buni M-Pesa Express takes over when
+ * Daraja refuses or is unavailable, and its result callback credits the
+ * learner through the same STK pipeline. PayHero is last resort because its
+ * bank channels intermediate the collection: the fee is a service_charge
+ * debited from the merchant wallet, and an unfunded (PENDING) wallet blocks
+ * the STK outright.
  *
  * `payment_collection_routes.priority` orders rails; STK_PROVIDER_ORDER
  * re-ranks STK candidates for the purposes that declare a failover contract.
@@ -43,8 +44,8 @@ class CollectionRailResolver
 {
     /** provider code => canonical financial_channels.code used to initiate a collection */
     private const RAIL_CHANNELS = [
-        'kcb_buni'        => 'kcb_buni_ipn',    // PRIMARY STK for fees/transport
-        'safaricom_daraja' => 'safaricom_stk',  // STK fallback (LIPA_NA_MPESA_ONLINE)
+        'kcb_buni'        => 'kcb_buni_ipn',    // STK fallback for fees/transport (M-Pesa Express)
+        'safaricom_daraja' => 'safaricom_stk',  // PRIMARY STK (LIPA_NA_MPESA_ONLINE)
         'payhero'         => 'payhero_stk',      // LAST RESORT STK (aggregator)
     ];
 
@@ -54,8 +55,8 @@ class CollectionRailResolver
      * `payment_collection_routes.priority` values so intent and data agree.
      */
     private const STK_PROVIDER_ORDER = [
-        'fees'      => ['kcb_buni', 'safaricom_daraja', 'payhero'],
-        'transport' => ['kcb_buni', 'safaricom_daraja', 'payhero'],
+        'fees'      => ['safaricom_daraja', 'kcb_buni', 'payhero'],
+        'transport' => ['safaricom_daraja', 'kcb_buni', 'payhero'],
         'uniforms'  => ['safaricom_daraja', 'payhero'],
     ];
 

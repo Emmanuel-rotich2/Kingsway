@@ -68,10 +68,16 @@ class TransportPaymentService
         } catch (\Throwable $routingError) { \App\API\Services\Logger::legacyError('[TransportPaymentService] routing reference registration failed: '.$routingError->getMessage()); }
 
         if (CollectionMethods::isPrompt($method)) {
+            // The prompt shows the parent's own transport reference,
+            // T-<admission number>; TRN-<intent> stays the routing key.
+            $adm = $this->db->prepare('SELECT admission_no FROM students WHERE id = ?');
+            $adm->execute([(int)$e['student_id']]);
+            $admissionNo = trim((string)$adm->fetchColumn());
             $result = (new CollectionFallbackService($this->db))->initiate('transport', [
                 'amount' => $amount,
                 'phone' => $phone,
-                'reference' => 'TRN-' . $intentId,
+                'reference' => $admissionNo !== '' ? 'T-' . $admissionNo : 'TRN-' . $intentId,
+                'routing_reference' => 'TRN-' . $intentId,
                 'description' => 'Transport payment',
                 'financial_account_id' => $financialAccountId,
             ]);
@@ -113,14 +119,15 @@ class TransportPaymentService
         } catch (\Throwable $e) { if ($this->db->inTransaction()) $this->db->rollBack(); throw $e; }
     }
 
-    public function reconcileDaraja(string $checkoutId, ?string $providerReference, float $amount): bool
+    /** Settle a prompt (STK) intent by its CheckoutRequestID; $providerName names the rail that carried it. */
+    public function reconcileDaraja(string $checkoutId, ?string $providerReference, float $amount, string $providerName = 'mpesa_daraja'): bool
     {
         $stmt = $this->db->prepare("SELECT * FROM transport_payment_intents WHERE channel=? AND (provider_request_id=? OR idempotency_reference=?) AND status IN ('pending','accepted') LIMIT 1");
         $stmt->execute([CollectionMethods::PROMPT, $checkoutId, $checkoutId]); $intent = $stmt->fetch(PDO::FETCH_ASSOC);
         
         if (!$intent) return false;
         if (abs((float)$intent['amount'] - $amount) > 0.01) throw new RuntimeException('Transport payment amount mismatch');
-        $payment = $this->recordConfirmed((int)$intent['entitlement_id'], ['amount'=>$amount,'payment_method'=>'mpesa','provider_name'=>'mpesa_daraja','provider_reference'=>$providerReference ?: $checkoutId,'verified_provider_callback'=>true,'financial_account_id'=>(int)$intent['financial_account_id']], 0, (int)$intent['financial_account_id']);
+        $payment = $this->recordConfirmed((int)$intent['entitlement_id'], ['amount'=>$amount,'payment_method'=>'mpesa','provider_name'=>$providerName,'provider_reference'=>$providerReference ?: $checkoutId,'verified_provider_callback'=>true,'financial_account_id'=>(int)$intent['financial_account_id']], 0, (int)$intent['financial_account_id']);
         $this->markConfirmed((int)$intent['id'], $providerReference ?: $checkoutId);
         $this->notifyParent((int)$intent['student_id'], $amount, $providerReference ?: $checkoutId);
         return (bool)$payment;

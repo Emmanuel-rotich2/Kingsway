@@ -95,6 +95,7 @@ class ReadOnlyDatabase:
             connect_timeout=self.config.db_connect_timeout,
             read_timeout=self.config.db_read_timeout,
             autocommit=True,
+            init_command=self.config.db_init_command,
             ssl_ca=self.config.db_ssl_ca or None,
             ssl_verify_cert=bool(self.config.db_ssl_ca),
             ssl_verify_identity=bool(self.config.db_ssl_ca),

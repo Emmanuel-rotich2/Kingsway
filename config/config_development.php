@@ -432,11 +432,15 @@ define(
 
 define('KCB_FUNDS_TRANSFER_PATH', $_ENV['KCB_FUNDS_TRANSFER_PATH'] ?? '/fundstransfer/1.0.0/api/v1/transfer');
 define('KCB_COMPANY_CODE', $_ENV['KCB_COMPANY_CODE'] ?? '');
-define('KCB_FUNDS_TRANSFER_TRANSACTION_TYPE', $_ENV['KCB_FUNDS_TRANSFER_TRANSACTION_TYPE'] ?? 'IF');
+// KCB FT type for other banks: PL (PesaLink), EF (EFT) or RT (RTGS). KCB-to-KCB is IF, M-Pesa MO.
+define('KCB_FUNDS_TRANSFER_INTERBANK_TYPE', $_ENV['KCB_FUNDS_TRANSFER_INTERBANK_TYPE'] ?? 'PL');
 define('KCB_IPN_PATH', $_ENV['KCB_IPN_PATH'] ?? '/ipn/1.0.0');
 define('KCB_MPESA_EXPRESS_PATH', $_ENV['KCB_MPESA_EXPRESS_PATH'] ?? '/mm/api/request/1.0.0');
-define('KCB_MPESA_ROUTE_CODE', $_ENV['KCB_MPESA_ROUTE_CODE'] ?? '207');
-define('KCB_MPESA_OPERATION', $_ENV['KCB_MPESA_OPERATION'] ?? 'STKPush');
+// M-Pesa Express invoiceNumber is "<KCB account or till>-<reference>"; fees and
+// transport settle into different KCB accounts. Uniforms default to fees.
+define('KCB_STK_FEES_ACCOUNT', $_ENV['KCB_STK_FEES_ACCOUNT'] ?? '');
+define('KCB_STK_TRANSPORT_ACCOUNT', $_ENV['KCB_STK_TRANSPORT_ACCOUNT'] ?? '');
+define('KCB_STK_UNIFORMS_ACCOUNT', $_ENV['KCB_STK_UNIFORMS_ACCOUNT'] ?? '');
 define('KCB_TRANSFER_STATUS_PATH', $_ENV['KCB_TRANSFER_STATUS_PATH'] ?? '/kcb/bi/ips/p2p/transfer/status/inquiry/1.0.0');
 define('KCB_ACCOUNT_BALANCE_PATH', $_ENV['KCB_ACCOUNT_BALANCE_PATH'] ?? '/accountservices/1.0.0/api/v1/balance');
 define('KCB_ACCOUNT_VALIDATE_PATH', $_ENV['KCB_ACCOUNT_VALIDATE_PATH'] ?? '/accountservices/1.0.0/api/v1/validate');

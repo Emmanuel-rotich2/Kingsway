@@ -795,11 +795,36 @@ class PaymentsAPI extends BaseAPI
             if ($verifier->shouldEnforce() && !$verifier->verify($headers, $raw)) {
                 return ['status' => 'error', 'code' => 401, 'message' => 'Invalid KCB callback signature'];
             }
+            // The documented result is Safaricom's stkCallback envelope, which
+            // names no invoice: the prompt is found by its CheckoutRequestID,
+            // recorded when KCB accepted it, and credited through the same
+            // pipeline as a Daraja prompt (idempotent per checkout).
+            $stk = \App\API\Services\payments\KcbMpesaExpressService::parseResultCallback($callbackData);
+            if ($stk !== null) {
+                $result = (new MpesaPaymentService())->processCallback($callbackData, 'kcb_buni');
+                if (empty($result['success'])) {
+                    // Not acknowledged, so KCB delivers the result again.
+                    return ['status' => 'error', 'code' => (int) ($result['code'] ?? 500) ?: 500, 'message' => (string) ($result['message'] ?? 'Callback processing failed')];
+                }
+                $processed = !empty($result['data']['processed']);
+                return [
+                    'status' => 'success',
+                    'data' => [
+                        'processed' => $processed,
+                        'provider_status' => (string) $stk['result_code'],
+                        'checkout_request_id' => $stk['checkout_request_id'],
+                        'receipt' => $stk['receipt'],
+                    ],
+                    'message' => $processed
+                        ? 'Buni M-Pesa Express payment confirmed'
+                        : (string) ($result['message'] ?? 'Buni callback received'),
+                ];
+            }
             // Buni M-Pesa Express is used for fees, transport, and uniforms.
             // Route the callback through the same purpose-aware router used by
             // Buni account/till IPNs; it must not be transport-only.
             $flat = $this->flattenKcbPayload($callbackData);
-            $invoice = trim((string)($flat['invoiceNumber'] ?? $flat['invoice_number'] ?? $flat['billRefNumber'] ?? $flat['customerReference'] ?? $flat['businessKey'] ?? ''));
+            $invoice = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string)($flat['invoiceNumber'] ?? $flat['invoice_number'] ?? $flat['billRefNumber'] ?? $flat['customerReference'] ?? $flat['businessKey'] ?? ''));
             $amount = (float)($flat['amount'] ?? $flat['transactionAmount'] ?? $flat['transactionAmt'] ?? $flat['debitAmount'] ?? 0);
             $transaction = trim((string)($flat['transactionReference'] ?? $flat['transactionID'] ?? $flat['transactionId'] ?? $flat['receipt'] ?? $flat['messageID'] ?? $flat['checkoutRequestID'] ?? ''));
             $resultCode = $flat['ResultCode'] ?? $flat['resultCode'] ?? $flat['responseCode'] ?? $flat['statusCode'] ?? null;
@@ -1084,12 +1109,34 @@ class PaymentsAPI extends BaseAPI
                 FILE_APPEND
             );
             $requestId = $validationData['requestId'] ?? '';
-            $customerReference = $validationData['customerReference'] ?? '';
+            $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($validationData['customerReference'] ?? ''));
             $organizationReference = $validationData['organizationReference'] ?? '';
             $creditAccountIdentifier = '';
             $structuredStudentId = 0;
             $structuredStudentName = '';
             $structuredPurpose = '';
+
+            // Validation only runs for KCB's own channels (app, branch,
+            // agents, internet banking). Transport is paid by mobile money
+            // only, so a T-<admission> reference is refused here before the
+            // payer is charged.
+            if ((new ReferenceNormalizer())->purposeFromReference((string) $customerReference) === 'transport') {
+                (new \App\API\Services\UploadService())->writeFile(
+                    $logFile,
+                    $this->timestamp . " - REJECTED: Transport reference '{$customerReference}' on a KCB channel\n\n",
+                    FILE_APPEND
+                );
+                return [
+                    'transactionID' => $requestId,
+                    'statusCode' => '1',
+                    'statusMessage' => 'Transport is paid by M-Pesa only. Use the admission number to pay school fees.',
+                    'CustomerName' => '',
+                    'billAmount' => '0.00',
+                    'currency' => 'KES',
+                    'billType' => 'PARTIAL',
+                    'creditAccountIdentifier' => '',
+                ];
+            }
 
             // Resolve the destination ledger read-only.
             // Validation is a PRE-AUTHORISATION callback: KCB asks whether to
@@ -1646,7 +1693,7 @@ class PaymentsAPI extends BaseAPI
             );
             $transactionReference = $notificationData['transactionReference'] ?? '';
             $requestId = $notificationData['requestId'] ?? '';
-            $customerReference = $notificationData['customerReference'] ?? '';
+            $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($notificationData['customerReference'] ?? ''));
             $transactionAmount = floatval($notificationData['transactionAmount'] ?? 0);
             $customerName = $notificationData['customerName'] ?? '';
             $customerMobile = $notificationData['customerMobileNumber'] ?? '';
@@ -1667,6 +1714,14 @@ class PaymentsAPI extends BaseAPI
             }
             if (empty($transactionReference) || empty($customerReference) || $transactionAmount <= 0) {
                 throw new \Exception("Missing required fields: TransRef={$transactionReference}, CustRef={$customerReference}, Amount={$transactionAmount}", self::KCB_REJECTION);
+            }
+            // A KCB M-Pesa Express prompt is credited from its result callback
+            // under the M-Pesa receipt. If KCB also notifies that payment, the
+            // same receipt must not be posted a second time.
+            $stkCredited = $this->db->prepare("SELECT id FROM mpesa_transactions WHERE mpesa_code = ? AND status IN ('processed','reconciled') LIMIT 1");
+            $stkCredited->execute([(string) $transactionReference]);
+            if ($stkCredited->fetchColumn()) {
+                return ['transactionID'=>$requestId,'statusCode'=>'0','statusMessage'=>'Notification received successfully (already processed)'];
             }
             if (preg_match('/^(FEE|TRN|U|UC|UNIFORM)-/i', (string)$customerReference) || preg_match('/^T-/i', (string)$customerReference) || (new \App\API\Services\payments\PaymentRoutingService($this->db))->isConfiguredAccount('kcb_buni', $notificationData['creditAccountIdentifier'] ?? null)) {
                 try {
@@ -2880,14 +2935,38 @@ class PaymentsAPI extends BaseAPI
             ? KCB_CALLBACK_BASE_URL
             : (defined('BASE_URL') ? BASE_URL : '');
         $service = new \App\API\Services\payments\KcbMpesaExpressService();
-        return $service->initiate([
-            'phone_number' => $data['phone'] ?? $data['phone_number'] ?? '',
-            'amount' => $data['amount'] ?? 0,
-            'invoice_number' => $data['invoice_number'] ?? $data['admission_no'] ?? $data['account_reference'] ?? '',
-            'description' => $data['description'] ?? 'School fees',
-            'callback_url' => $data['callback_url'] ?? rtrim($base, '/') . '/api/payments/kcb-notification',
-            'message_id' => $data['message_id'] ?? null,
-        ]);
+        $purpose = strtolower(trim((string) ($data['purpose'] ?? 'fees')));
+        $invoice = trim((string) ($data['invoice_number'] ?? $data['admission_no'] ?? $data['account_reference'] ?? ''));
+        $phone = (string) ($data['phone'] ?? $data['phone_number'] ?? '');
+        try {
+            $result = $service->initiate([
+                'phone_number' => $phone,
+                'amount' => $data['amount'] ?? 0,
+                'invoice_number' => $invoice,
+                'purpose' => $purpose,
+                'description' => $data['description'] ?? 'School fees',
+                'callback_url' => $data['callback_url'] ?? rtrim($base, '/') . '/api/payments/kcb-mpesa-express-callback',
+                'message_id' => $data['message_id'] ?? null,
+            ]);
+            if (!empty($result['accepted'])) {
+                // Without this row the result callback has nothing to credit.
+                $route = (new \App\API\Services\payments\CollectionRailResolver($this->db))->candidates($purpose, 0, 'kcb_buni')[0] ?? null;
+                if ($route) {
+                    (new MpesaPaymentService())->recordKcbStkRequest(
+                        $invoice,
+                        preg_replace('/\D+/', '', $phone),
+                        (float) ($data['amount'] ?? 0),
+                        (string) ($result['checkout_request_id'] ?? ''),
+                        (string) $route['account_identifier'],
+                        (int) ($route['settlement_financial_account_id'] ?: $route['financial_account_id']),
+                        $result
+                    );
+                }
+            }
+            return $result;
+        } catch (\Exception $e) {
+            return $this->errorResponse($e->getMessage(), 422);
+        }
     }
 
     public function triggerStkQuery(array $data): array

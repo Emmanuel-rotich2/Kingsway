@@ -2581,9 +2581,9 @@ class ParentPortalManager extends BaseAPI
             }
 
             // Provider is a system decision, not a parent choice. STK rails
-            // are attempted in business order: PayHero first, Daraja Express
-            // fallback — failing over only while no provider has accepted the
-            // request. KCB Buni is C2B/IPN only and never prompts an STK.
+            // are attempted in business order: Daraja Express first, KCB Buni
+            // M-Pesa Express fallback, PayHero last — failing over only while
+            // no provider has accepted the request.
             $provider = strtolower(trim((string) ($data['provider'] ?? 'auto')));
             if (!in_array($provider, ['auto', 'buni', 'daraja', 'payhero'], true)) {
                 return $this->errorResponse('Unsupported payment provider', 400);
@@ -2602,10 +2602,12 @@ class ParentPortalManager extends BaseAPI
                 $providerLabels = [
                     'payhero' => 'payhero',
                     'safaricom_daraja' => 'daraja',
+                    'kcb_buni' => 'buni',
                 ];
                 $messages = [
                     'payhero' => 'M-Pesa prompt sent. Check your phone and enter your PIN.',
                     'safaricom_daraja' => 'M-Pesa STK Push sent. Check your phone and enter PIN.',
+                    'kcb_buni' => 'M-Pesa prompt sent. Check your phone and enter your PIN.',
                 ];
                 $providerResult = $result['result']['provider'] ?? [];
 

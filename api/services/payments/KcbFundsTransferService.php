@@ -27,6 +27,19 @@ class KcbFundsTransferService
     private $companyCode;
     private $transactionType;
 
+    /** KCB FT specification, Appendix 2: participant codes keyed by bank name. */
+    private const BANK_CODES = [
+        'KCB' => '01', 'STANCHART' => '02', 'ABSA' => '03', 'BANK OF INDIA' => '05', 'BANK OF BARODA' => '06',
+        'NCBA' => '07', 'PRIME' => '10', 'COOP' => '11', 'NBK' => '12', 'M-ORIENTAL' => '14',
+        'CITI' => '16', 'HABIB AG ZURICH' => '17', 'MIDDLE EAST' => '18', 'BANK OF AFRICA' => '19',
+        'CONSOLIDATED' => '23', 'CREDIT' => '25', 'ACCESS' => '26', 'STANBIC' => '31', 'ABC' => '35',
+        'ECO' => '43', 'ECOBANK' => '43', 'SPIRE' => '49', 'PARAMOUNT' => '50', 'KINGDOM' => '51',
+        'GT' => '53', 'VICTORIA' => '54', 'GUARDIAN' => '55', 'I&M' => '57', 'DEVELOPMENT' => '59',
+        'SBM' => '60', 'HOUSING FINANCE' => '61', 'DTB' => '63', 'MAYFAIR' => '65', 'SIDIAN' => '66',
+        'EQUITY' => '68', 'FAMILY' => '70', 'GULF AFRICAN' => '72', 'FIRST COMMUNITY' => '74',
+        'DIB' => '75', 'UBA' => '76', 'KWFT' => '78', 'FAULU' => '79', 'POST' => '99', 'MPESA' => 'MPESA',
+    ];
+
     /** @var array<string, array{token:string, expires_at:int}> */
     private static $tokenCache = [];
 
@@ -43,9 +56,10 @@ class KcbFundsTransferService
         // financial-account identifier selected for this transaction.
         $this->debitAccount = '';
         $this->companyCode = defined('KCB_COMPANY_CODE') ? (string) KCB_COMPANY_CODE : '';
-        $this->transactionType = defined('KCB_FUNDS_TRANSFER_TRANSACTION_TYPE')
-            ? (string) KCB_FUNDS_TRANSFER_TRANSACTION_TYPE
-            : 'IF';
+        // KCB FT Appendix 1 codes for transfers to other banks: PL (PesaLink),
+        // EF (EFT) or RT (RTGS). KCB-to-KCB is always IF, M-Pesa always MO.
+        $interbank = strtoupper(defined('KCB_FUNDS_TRANSFER_INTERBANK_TYPE') ? (string) KCB_FUNDS_TRANSFER_INTERBANK_TYPE : 'PL');
+        $this->transactionType = in_array($interbank, ['PL', 'EF', 'RT'], true) ? $interbank : 'PL';
     }
 
     /**
@@ -120,9 +134,19 @@ class KcbFundsTransferService
             }
 
             $reference = strtoupper(substr((string) ($data['transaction_reference'] ?? $this->generateReference()), 0, 12));
+            $bankCode = trim((string) ($data['bank_code'] ?? '')) !== ''
+                ? strtoupper(trim((string) $data['bank_code']))
+                : $this->getBankCode($bankName);
+            $requestedType = strtoupper(trim((string) ($data['transaction_type'] ?? '')));
+            $transactionType = match (true) {
+                $bankCode === '01' => 'IF',
+                $bankCode === 'MPESA' => 'MO',
+                in_array($requestedType, ['PL', 'EF', 'RT'], true) => $requestedType,
+                default => $this->transactionType,
+            };
             $payload = [
                 'companyCode' => $this->companyCode,
-                'transactionType' => $this->transactionType,
+                'transactionType' => $transactionType,
                 'debitAccountNumber' => $debitAccount,
                 'creditAccountNumber' => $accountNumber,
                 'debitAmount' => $amount,
@@ -132,12 +156,7 @@ class KcbFundsTransferService
                 'beneficiaryDetails' => substr(trim((string) ($data['beneficiary_name'] ?? '')), 0, 35),
             ];
 
-            $normalizedBank = strtoupper($bankName);
-            // FT v1.4 expects beneficiaryBankCode for IF/EFT/RTGS. KCB's
-            // participant code is 01; callers may override it explicitly.
-            $payload['beneficiaryBankCode'] = trim((string) ($data['bank_code'] ?? '')) !== ''
-                ? trim((string) $data['bank_code'])
-                : (($normalizedBank === 'KCB' || $normalizedBank === 'KCB BANK') ? '01' : $this->getBankCode($bankName));
+            $payload['beneficiaryBankCode'] = $bankCode;
 
             $path = defined('KCB_FUNDS_TRANSFER_PATH')
                 ? (string) KCB_FUNDS_TRANSFER_PATH
@@ -459,17 +478,23 @@ class KcbFundsTransferService
     private function getBankCode(string $bankName): string
     {
         $key = strtoupper(trim(preg_replace('/\s+/', ' ', $bankName)));
-        $bankCodes = [
-            'EQUITY' => '68', 'EQUITY BANK' => '68',
-            'CO-OPERATIVE' => '11', 'COOP' => '11', 'COOPERATIVE BANK' => '11',
-            'ABSA' => '03', 'BARCLAYS' => '03', 'NCBA' => '07', 'STANBIC' => '31',
-            'STANDARD CHARTERED' => '02', 'I&M' => '57', 'FAMILY BANK' => '70',
-            'DTB' => '63', 'DIAMOND TRUST' => '63',
-        ];
-        if (!isset($bankCodes[$key])) {
-            throw new Exception('Unsupported beneficiary bank; configure its official KCB bank code first.');
+        $key = trim((string) preg_replace('/\s+(BANK|KENYA|LIMITED|LTD|PLC)\b\.?/', '', $key));
+        $key = trim((string) preg_replace('/\s+OF$/', '', $key));
+        if (isset(self::BANK_CODES[$key])) {
+            return self::BANK_CODES[$key];
         }
-        return $bankCodes[$key];
+        $aliases = [
+            'KCB BANK' => '01', 'KENYA COMMERCIAL' => '01', 'STANDARD CHARTERED' => '02', 'BARCLAYS' => '03',
+            'CO-OPERATIVE' => '11', 'COOPERATIVE' => '11', 'CO-OP' => '11', 'NATIONAL' => '12', 'NATIONAL OF' => '12',
+            'DEVELOPMENT OF' => '59', 'GT' => '53',
+            'ORIENTAL' => '14', 'CITIBANK' => '16', 'HABIB' => '17', 'GUARANTY TRUST' => '53',
+            'DIAMOND TRUST' => '63', 'HFC' => '61', 'HOUSING FINANCE' => '61', 'POSTBANK' => '99',
+            'POST' => '99', 'M-PESA' => 'MPESA', 'SAFARICOM' => 'MPESA', 'I & M' => '57',
+        ];
+        if (isset($aliases[$key])) {
+            return $aliases[$key];
+        }
+        throw new Exception('Beneficiary bank "' . $bankName . '" is not in KCB\'s bank code list.');
     }
 
     private function logTransaction(string $account, float $amount, array $response): void
