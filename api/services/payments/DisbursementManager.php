@@ -373,29 +373,10 @@ class DisbursementManager
             'idempotency_reference' => 'PAYROLL-' . (int) $payrollId . '-STAFF-' . (int) $payment['id'],
         ]);
 
-        $status = in_array($result['status'] ?? '', ['success', 'pending'], true) ? 'processing' : 'failed';
-        $this->db->prepare(
-            "UPDATE disbursement_transactions
-             SET request_id = ?, transaction_ref = ?, status = ?,
-                 reconciliation_status = ?, next_status_inquiry_at = IF(? = 'pending', DATE_ADD(NOW(), INTERVAL 2 MINUTE), NULL),
-                 result_description = ?, callback_data = ?,
-                 failed_at = IF(? = 'failed', NOW(), failed_at)
-             WHERE id = ?"
-        )->execute([
-            $result['request_id'] ?? null,
-            $result['transaction_ref'] ?? null,
-            $status === 'processing' ? 'pending' : 'failed',
-            $status === 'processing' ? 'awaiting_callback' : 'manual_review',
-            $status === 'processing' ? 'pending' : 'failed',
-            $result['message'] ?? null,
-            json_encode($result),
-            $status,
-            $disbursementId,
-        ]);
-        if ($status === 'failed') {
-            (new KcbTransferReconciliationService($this->db, $this->kcbTransfer))
-                ->flagSubmissionException($disbursementId, (string) ($result['message'] ?? 'Submission failed.'));
-        }
+        $reference = (string) ($result['transaction_ref'] ?? ('PAYROLL-' . (int) $payrollId . '-STAFF-' . (int) $payment['id']));
+        $outcome = (new KcbTransferReconciliationService($this->db, $this->kcbTransfer))
+            ->recordSubmission($disbursementId, $result, $reference, (int) ($payment['_source_actor_user_id'] ?? 0) ?: null);
+        $status = $outcome === 'failed' ? 'failed' : 'processing';
         $this->db->prepare(
             "UPDATE payslips
              SET payment_status = ?, payment_reference = ?, paid_at = paid_at,
@@ -409,6 +390,8 @@ class DisbursementManager
         ]);
 
         $result['status'] = $status === 'processing' ? 'pending' : 'failed';
+        $result['disbursement_id'] = $disbursementId;
+        $result['submission'] = $outcome;
         return $result;
     }
 

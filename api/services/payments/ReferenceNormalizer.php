@@ -32,9 +32,14 @@ final class ReferenceNormalizer
 
         // Human-entered fee/transport/uniform prefixes are aliases, not new
         // business references. Do this only at the beginning of the value.
+        // UC- (uniform catalogue checkout) must be normalised before bare U-
+        // so "UC-KPS001-…" is not rewritten to "C-KPS001-…".
         $value = preg_replace('/^(?:FEES?|F[- ]?E[- ]?E)\-?/', 'FEE-', $value) ?: $value;
         $value = preg_replace('/^(?:TRANSPORT|T[- ]?R[- ]?N|T)\-?/', 'TRN-', $value) ?: $value;
-        $value = preg_replace('/^(?:UNIFORMS?|U)\-?/', 'U-', $value) ?: $value;
+        $value = preg_replace('/^UC\-?/', 'UC-', $value) ?: $value;
+        if (strpos($value, 'UC-') !== 0) {
+            $value = preg_replace('/^(?:UNIFORMS?|U)\-?/', 'U-', $value) ?: $value;
+        }
         return trim(preg_replace('/-+/', '-', $value) ?: $value, '-');
     }
 
@@ -63,7 +68,7 @@ final class ReferenceNormalizer
         $reference = $this->reference($value);
         if (strpos($reference, 'FEE-') === 0) return 'fees';
         if (strpos($reference, 'TRN-') === 0) return 'transport';
-        if (strpos($reference, 'U-') === 0) return 'uniforms';
+        if (strpos($reference, 'UC-') === 0 || strpos($reference, 'U-') === 0) return 'uniforms';
         return null;
     }
 }

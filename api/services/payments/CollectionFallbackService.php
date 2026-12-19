@@ -11,11 +11,12 @@ use Throwable;
 /**
  * Initiates online collections through the configured rails in priority order.
  *
- * ARCHITECTURE:
- *   - PayHero = PRIMARY STK Push aggregator (all purposes: fees, transport, uniforms)
- *   - Daraja Express (LIPA_NA_MPESA_ONLINE) = STK FALLBACK (all purposes)
- *   - KCB Buni = C2B/IPN ONLY (Lipa na KCB / Lipa Karo) — NO STK
- *   - Daraja C2B = Real-time validation + confirmation (Uniforms primary, Fees/Transport fallback)
+ * ARCHITECTURE (order: CollectionRailResolver::STK_PROVIDER_ORDER):
+ *   - Daraja Express (LIPA_NA_MPESA_ONLINE) = PRIMARY STK Push (all purposes)
+ *   - KCB Buni M-Pesa Express = STK FALLBACK for fees and transport
+ *   - PayHero = last-resort STK aggregator
+ *   - Daraja C2B = validation + confirmation for paybill payments (SIM toolkit, M-Pesa app)
+ *   - KCB Buni validation + IPN = bank channels (branch, agent, ATM, KCB app)
  *
  * Failover is initiation-time only: the next rail is attempted only when the
  * previous rail refused or could not be reached. Once a provider has accepted
@@ -53,7 +54,10 @@ final class CollectionFallbackService
      *   purpose                (string, required) fees | transport | uniforms
      *   amount                 (numeric, required)
      *   phone                  (string, required) canonical 2547XXXXXXXX
-     *   reference              (string, required) routing reference (admission no, TRN-…, U-…)
+     *   reference              (string, required) reference shown on the prompt (admission no, T-<admission no>, U-…)
+     *   routing_reference      (string, optional) registered reference when it differs from the
+     *                          prompt's (transport intents: TRN-<intent>); checked before sending
+     *                          and used by rails that reconcile by reference (PayHero)
      *   customer_name          (string, optional)
      *   description            (string, optional)
      *   financial_account_id   (int, optional) restrict rails to one account (payer's choice)
@@ -90,7 +94,7 @@ final class CollectionFallbackService
         // then match no learner, landing in payment_unmatched_cases with no
         // ledger posting. Refusing it here is cheap; undoing it afterwards is
         // not. Checked once for the whole attempt, not per rail.
-        $routing = $this->referenceIsRoutable((string) ($context['reference'] ?? ''), $purpose);
+        $routing = $this->referenceIsRoutable((string) ($context['routing_reference'] ?? $context['reference'] ?? ''), $purpose);
         if (!$routing['routable']) {
             $this->journal($context, $candidates[0], false, $routing['message'], 'reference_unroutable');
             return [
@@ -185,12 +189,25 @@ final class CollectionFallbackService
                     'phone_number' => $phone,
                     'amount' => $amount,
                     'invoice_number' => $reference,
+                    'collection_account' => (string) ($candidate['destination_account_identifier'] ?? ''),
                     'description' => $description,
                     'callback_url' => $callback,
                     'shared_short_code' => (bool) ($context['shared_short_code'] ?? true),
                     'org_short_code' => (string) ($context['org_short_code'] ?? ''),
                     'org_pass_key' => (string) ($context['org_pass_key'] ?? ''),
                 ]);
+
+                if (!empty($result['accepted'])) {
+                    (new MpesaPaymentService())->recordKcbStkRequest(
+                        $reference,
+                        $phone,
+                        $amount,
+                        (string) ($result['checkout_request_id'] ?? ''),
+                        (string) $candidate['account_identifier'],
+                        (int) ($candidate['settlement_financial_account_id'] ?: $candidate['financial_account_id']),
+                        $result
+                    );
+                }
 
                 return [
                     'accepted' => !empty($result['accepted']),
@@ -206,7 +223,8 @@ final class CollectionFallbackService
                 $result = (new PayheroPaymentService($this->db))->initiate([
                     'phone_number' => $phone,
                     'amount' => $amount,
-                    'external_reference' => $reference,
+                    // PayHero's callback is routed by this reference, not a checkout id.
+                    'external_reference' => (string) ($context['routing_reference'] ?? $reference),
                     'purpose' => $purpose,
                     'customer_name' => (string) ($context['customer_name'] ?? ''),
                     'channel_id' => (int) $candidate['account_identifier'],
@@ -225,7 +243,7 @@ final class CollectionFallbackService
 
             case 'safaricom_daraja':
             case 'mpesa_daraja':
-                // Daraja Express STK Push (LIPA_NA_MPESA_ONLINE) - FALLBACK only
+                // Daraja Express STK Push (LIPA_NA_MPESA_ONLINE) - primary
                 $result = (new MpesaPaymentService())->initiateSTKPush(
                     $reference,
                     $phone,
@@ -244,7 +262,7 @@ final class CollectionFallbackService
                 ];
         }
 
-        throw new RuntimeException("Provider {$candidate['provider_code']} cannot initiate an online collection. Only PayHero (primary) and Daraja Express (fallback) support STK Push.");
+        throw new RuntimeException("Provider {$candidate['provider_code']} cannot initiate an online collection. Only Daraja Express, KCB Buni M-Pesa Express and PayHero support STK Push.");
     }
 
     private function attemptRecord(array $candidate, bool $accepted, string $message): array

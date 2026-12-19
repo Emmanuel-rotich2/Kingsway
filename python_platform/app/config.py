@@ -9,6 +9,7 @@ and governance edge and relays requests to this service.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +31,13 @@ def _env_int(name: str, default: int) -> int:
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def _session_time_zone(raw: str) -> str:
+    # Interpolated into SET time_zone, so only a numeric offset is accepted.
+    if re.fullmatch(r"[+-](0\d|1[0-4]):[0-5]\d", raw):
+        return raw
+    return "+03:00"
 
 
 def _env_list(name: str, default: tuple[str, ...]) -> list[str]:
@@ -205,6 +213,13 @@ class Config:
         self.db_user = _env("KINGSWAY_DB_USER")
         self.db_password = _env("KINGSWAY_DB_PASSWORD")
         self.db_ssl_ca = _env("KINGSWAY_DB_SSL_CA")
+        # Must match PHP's Database::SESSION_TIME_ZONE: reads_meta.refreshed_at
+        # is written here with NOW() and aged in PHP with NOW(). The server's
+        # own zone (UTC+2 in production) made every projection look an hour old.
+        self.db_session_time_zone = _session_time_zone(
+            _env("KINGSWAY_DB_SESSION_TIME_ZONE")
+        )
+        self.db_init_command = f"SET time_zone = '{self.db_session_time_zone}'"
         # No built-in schema names: local and production databases are named
         # differently, so a default would silently aim production at the wrong
         # schema. Production sets these via SetEnv in the Python subdomain's

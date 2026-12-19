@@ -83,7 +83,7 @@ class PaymentsAPI extends BaseAPI
                     $parameters[$param['Key']] = $param['Value'];
                 }
             }
-            $stmt = $this->db->prepare("SELECT id, disbursement_type, payment_purpose, source_financial_account_id, recipient_id, amount, phone_number, recipient_name, payslip_id, payroll_payout_leg_id, refund_request_id, status, reconciliation_status FROM disbursement_transactions WHERE conversation_id = ? OR originator_conversation_id = ? LIMIT 1");
+            $stmt = $this->db->prepare("SELECT id, status FROM disbursement_transactions WHERE conversation_id = ? OR originator_conversation_id = ? LIMIT 1");
             $stmt->execute([$conversationID, $originatorConversationID]);
             $disbursement = $stmt->fetch(\PDO::FETCH_ASSOC);
             if (!$disbursement) {
@@ -108,7 +108,8 @@ class PaymentsAPI extends BaseAPI
             $lockedStmt = $this->db->prepare(
                 "SELECT id, disbursement_type, payment_purpose, source_financial_account_id,
                         recipient_id, amount, phone_number, recipient_name, payslip_id,
-                        payroll_payout_leg_id, refund_request_id, status, reconciliation_status
+                        payroll_payout_leg_id, refund_request_id, expense_id,
+                        statutory_remittance_attempt_id, status, reconciliation_status
                  FROM disbursement_transactions WHERE id=? FOR UPDATE"
             );
             $lockedStmt->execute([(int) $disbursement['id']]);
@@ -120,6 +121,20 @@ class PaymentsAPI extends BaseAPI
             if (in_array((string) ($disbursement['status'] ?? ''), ['completed', 'failed'], true)) {
                 $this->db->commit();
                 return ['ResultCode' => 0, 'ResultDesc' => 'B2C callback already processed'];
+            }
+            if ((string) $disbursement['status'] === 'cancelled') {
+                $this->db->prepare(
+                    "INSERT INTO kcb_disbursement_exceptions
+                        (disbursement_id, exception_code, reason, status, first_detected_at, last_detected_at)
+                     VALUES (?, 'result_after_cancel', ?, 'open', NOW(), NOW())
+                     ON DUPLICATE KEY UPDATE exception_code = VALUES(exception_code), reason = VALUES(reason),
+                        status = 'open', last_detected_at = NOW(), resolved_by = NULL, resolved_at = NULL"
+                )->execute([
+                    (int) $disbursement['id'],
+                    substr('M-Pesa result ' . $resultCode . ' (' . ($transactionID ?? 'no receipt') . ') arrived for a cancelled payout: ' . $resultDesc, 0, 500),
+                ]);
+                $this->db->commit();
+                return ['ResultCode' => 0, 'ResultDesc' => 'Result queued for finance review'];
             }
 
             $fullyPaid = false;
@@ -135,12 +150,8 @@ class PaymentsAPI extends BaseAPI
                     ];
                 }
                 if ((int) ($disbursement['source_financial_account_id'] ?? 0) <= 0) {
-                    $this->db->rollBack();
+                    // Safaricom has paid; record it and leave the journal to finance.
                     \App\API\Services\Logger::legacyError('[PaymentsAPI] B2C callback has no source financial account for disbursement ' . (int) $disbursement['id']);
-                    return [
-                        'ResultCode' => 1,
-                        'ResultDesc' => 'Disbursement source account is not configured'
-                    ];
                 }
                 $stmt = $this->db->prepare(
                     "UPDATE disbursement_transactions
@@ -158,24 +169,8 @@ class PaymentsAPI extends BaseAPI
                     json_encode($callbackData),
                     $disbursement['id']
                 ]);
-                if (!empty($disbursement['payroll_payout_leg_id'])) {
-                    $legOutcome = (new \App\API\Services\payments\PayrollPayoutService($this->db))
-                        ->applyDisbursementOutcome((int) $disbursement['id']);
-                    $fullyPaid = (bool) ($legOutcome['fully_paid'] ?? false);
-                } elseif (!empty($disbursement['payslip_id'])) {
-                    $stmt = $this->db->prepare("UPDATE payslips SET payslip_status = 'paid', payment_status = 'paid', payment_reference = ?, paid_at = NOW(), notes = CONCAT(COALESCE(notes, ''), '\nB2C success: ', ?) WHERE id = ?");
-                    $stmt->execute([$transactionID, $resultDesc, $disbursement['payslip_id']]);
-                    $run = $this->db->prepare("UPDATE payroll_runs pr
-                        JOIN payslips ps ON ps.payroll_month=pr.month AND ps.payroll_year=pr.year
-                        SET pr.status = CASE WHEN NOT EXISTS (SELECT 1 FROM payslips x WHERE x.payroll_month=pr.month AND x.payroll_year=pr.year AND x.payment_status <> 'paid') THEN 'paid' ELSE 'processing' END,
-                            pr.workflow = CASE WHEN NOT EXISTS (SELECT 1 FROM payslips x WHERE x.payroll_month=pr.month AND x.payroll_year=pr.year AND x.payment_status <> 'paid') THEN 'completed' ELSE 'processing' END
-                        WHERE ps.id = ?");
-                    $run->execute([$disbursement['payslip_id']]);
-                }
-                if (!empty($disbursement['refund_request_id'])) {
-                    $stmt = $this->db->prepare("UPDATE parent_refund_requests SET status = 'paid', provider_reference = ?, completed_at = NOW(), updated_at = NOW() WHERE id = ?");
-                    $stmt->execute([$transactionID, $disbursement['refund_request_id']]);
-                }
+                $fullyPaid = (new \App\API\Services\payments\DisbursementOutcomeService($this->db))
+                    ->settle($disbursement, true, (string) $transactionID, (string) $resultDesc);
                 $stmt = $this->db->prepare(
                     "UPDATE mpesa_transactions
                      SET status = 'processed', mpesa_code = ?, webhook_data = ?, raw_callback = ?
@@ -187,7 +182,6 @@ class PaymentsAPI extends BaseAPI
                 $logEntry = "[{$this->timestamp}] B2C SUCCESS: {$disbursement['recipient_name']} - KES {$disbursement['amount']} - Ref: $transactionID\n";
                 (new \App\API\Services\UploadService())->writeFile($logFile, $logEntry, FILE_APPEND);
                 $this->logPaymentWebhook('mpesa_b2c', $callbackData, 'processed', $disbursement, $transactionID);
-                (new FinancialPostingCoordinator($this->db))->postDisbursement('disbursement', (int)$disbursement['id'], (int)$disbursement['source_financial_account_id'], (string)($disbursement['payment_purpose'] ?: $disbursement['disbursement_type']), (string)$disbursement['amount']);
             } else {
                 $stmt = $this->db->prepare(
                     "UPDATE disbursement_transactions
@@ -203,23 +197,21 @@ class PaymentsAPI extends BaseAPI
                     json_encode($callbackData),
                     $disbursement['id']
                 ]);
-                if (!empty($disbursement['payroll_payout_leg_id'])) {
-                    $legOutcome = (new \App\API\Services\payments\PayrollPayoutService($this->db))
-                        ->applyDisbursementOutcome((int) $disbursement['id']);
-                    $fullyPaid = (bool) ($legOutcome['fully_paid'] ?? false);
-                } elseif (!empty($disbursement['payslip_id'])) {
-                    $stmt = $this->db->prepare("UPDATE payslips SET payment_status = 'failed', notes = CONCAT(COALESCE(notes, ''), '\nB2C failed: ', ?) WHERE id = ?");
-                    $stmt->execute([$resultDesc, $disbursement['payslip_id']]);
-                }
-                if (!empty($disbursement['refund_request_id'])) {
-                    $stmt = $this->db->prepare("UPDATE parent_refund_requests SET status = 'failed', updated_at = NOW() WHERE id = ?");
-                    $stmt->execute([$disbursement['refund_request_id']]);
-                }
+                (new \App\API\Services\payments\DisbursementOutcomeService($this->db))
+                    ->settle($disbursement, false, (string) ($transactionID ?? ''), (string) $resultDesc);
                 $logEntry = "[{$this->timestamp}] B2C FAILED: {$disbursement['recipient_name']} - KES {$disbursement['amount']} - Error: $resultDesc\n";
                 (new \App\API\Services\UploadService())->writeFile($logFile, $logEntry, FILE_APPEND);
                 $this->logPaymentWebhook('mpesa_b2c', $callbackData, 'failed', $disbursement, null);
             }
+            $this->db->prepare(
+                "UPDATE kcb_disbursement_exceptions
+                 SET status = 'resolved', resolved_at = NOW(), resolution_notes = ?
+                 WHERE disbursement_id = ? AND status = 'open'"
+            )->execute([substr('Settled by M-Pesa result: ' . $resultDesc, 0, 500), $disbursement['id']]);
             $this->db->commit();
+            if ($resultCode == 0) {
+                $this->postDisbursementJournal($disbursement);
+            }
             if ($fullyPaid && !empty($disbursement['payslip_id']) && ($disbursement['disbursement_type'] ?? '') === 'salary') {
                 (new \App\API\Services\PayrollChildFeeTransferService($this->db))->postForPayslip((int) $disbursement['payslip_id']);
             }
@@ -475,15 +467,28 @@ class PaymentsAPI extends BaseAPI
                     return ['ResultCode' => 0, 'ResultDesc' => 'Confirmation received successfully (already processed)'];
                 }
 
+                $admissionAccountId = 0;
+                try {
+                    $acct = $this->db->prepare(
+                        "SELECT COALESCE(r.settlement_financial_account_id, r.financial_account_id)
+                         FROM payment_collection_routes r
+                         JOIN payment_providers p ON p.id = r.provider_id
+                         WHERE p.code = 'safaricom_daraja' AND r.purpose = 'fees' AND r.active = 1
+                         ORDER BY r.priority ASC, r.id ASC LIMIT 1"
+                    );
+                    $acct->execute();
+                    $admissionAccountId = (int) $acct->fetchColumn();
+                } catch (\Throwable $ignored) {}
                 $this->db->prepare(
                     "INSERT INTO admission_payments
-                        (application_id, amount, payment_method, reference_no, receipt_no,
+                        (application_id, amount, financial_account_id, payment_method, reference_no, receipt_no,
                          payment_date, notes, status, recorded_by, created_at)
-                     VALUES (:application_id, :amount, 'mpesa', :reference_no, :receipt_no,
+                     VALUES (:application_id, :amount, :financial_account_id, 'mpesa', :reference_no, :receipt_no,
                              :payment_date, :notes, 'recorded', 1, NOW())"
                 )->execute([
                     'application_id' => $applicationId,
                     'amount' => $amount,
+                    'financial_account_id' => $admissionAccountId ?: null,
                     'reference_no' => $mpesaCode,
                     'receipt_no' => 'MPESA-' . $mpesaCode,
                     'payment_date' => $transDateFormatted,
@@ -795,11 +800,36 @@ class PaymentsAPI extends BaseAPI
             if ($verifier->shouldEnforce() && !$verifier->verify($headers, $raw)) {
                 return ['status' => 'error', 'code' => 401, 'message' => 'Invalid KCB callback signature'];
             }
+            // The documented result is Safaricom's stkCallback envelope, which
+            // names no invoice: the prompt is found by its CheckoutRequestID,
+            // recorded when KCB accepted it, and credited through the same
+            // pipeline as a Daraja prompt (idempotent per checkout).
+            $stk = \App\API\Services\payments\KcbMpesaExpressService::parseResultCallback($callbackData);
+            if ($stk !== null) {
+                $result = (new MpesaPaymentService())->processCallback($callbackData, 'kcb_buni');
+                if (empty($result['success'])) {
+                    // Not acknowledged, so KCB delivers the result again.
+                    return ['status' => 'error', 'code' => (int) ($result['code'] ?? 500) ?: 500, 'message' => (string) ($result['message'] ?? 'Callback processing failed')];
+                }
+                $processed = !empty($result['data']['processed']);
+                return [
+                    'status' => 'success',
+                    'data' => [
+                        'processed' => $processed,
+                        'provider_status' => (string) $stk['result_code'],
+                        'checkout_request_id' => $stk['checkout_request_id'],
+                        'receipt' => $stk['receipt'],
+                    ],
+                    'message' => $processed
+                        ? 'Buni M-Pesa Express payment confirmed'
+                        : (string) ($result['message'] ?? 'Buni callback received'),
+                ];
+            }
             // Buni M-Pesa Express is used for fees, transport, and uniforms.
             // Route the callback through the same purpose-aware router used by
             // Buni account/till IPNs; it must not be transport-only.
             $flat = $this->flattenKcbPayload($callbackData);
-            $invoice = trim((string)($flat['invoiceNumber'] ?? $flat['invoice_number'] ?? $flat['billRefNumber'] ?? $flat['customerReference'] ?? $flat['businessKey'] ?? ''));
+            $invoice = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string)($flat['invoiceNumber'] ?? $flat['invoice_number'] ?? $flat['billRefNumber'] ?? $flat['customerReference'] ?? $flat['businessKey'] ?? ''));
             $amount = (float)($flat['amount'] ?? $flat['transactionAmount'] ?? $flat['transactionAmt'] ?? $flat['debitAmount'] ?? 0);
             $transaction = trim((string)($flat['transactionReference'] ?? $flat['transactionID'] ?? $flat['transactionId'] ?? $flat['receipt'] ?? $flat['messageID'] ?? $flat['checkoutRequestID'] ?? ''));
             $resultCode = $flat['ResultCode'] ?? $flat['resultCode'] ?? $flat['responseCode'] ?? $flat['statusCode'] ?? null;
@@ -812,7 +842,7 @@ class PaymentsAPI extends BaseAPI
                     $callbackData,
                     $transaction,
                     $amount,
-                    $flat['creditAccountIdentifier'] ?? (defined('KCB_COLLECTION_ACCOUNT_IDENTIFIER') ? KCB_COLLECTION_ACCOUNT_IDENTIFIER : null),
+                    $flat['creditAccountIdentifier'] ?? null,
                     $invoice
                 );
                 $ok = ($routed['status'] ?? '') === 'processed';
@@ -996,21 +1026,19 @@ class PaymentsAPI extends BaseAPI
             $originator = $result['OriginatorConversationID'] ?? null;
             $conversation = $result['ConversationID'] ?? null;
 
+            // Status, balance and reversal results also land here. Only a
+            // result for one of our payouts may settle it, and only through
+            // the B2C handler that closes the business record and journal.
             if ($originator || $conversation) {
                 $stmt = $this->db->prepare(
-                    "UPDATE disbursement_transactions
-                     SET status = IF(? = 0, 'completed', 'failed'),
-                         result_description = ?,
-                         transaction_ref = COALESCE(transaction_ref, ?),
-                         callback_data = ?,
-                         completed_at = IF(? = 0, NOW(), completed_at),
-                         failed_at = IF(? = 0, failed_at, NOW())
-                     WHERE originator_conversation_id = ? OR conversation_id = ?"
+                    "SELECT id FROM disbursement_transactions
+                     WHERE channel = 'mpesa_b2c' AND (originator_conversation_id = ? OR conversation_id = ?)
+                     LIMIT 1"
                 );
-                $stmt->execute([
-                    $resultCode, $resultDesc, $conversation, json_encode($callbackData),
-                    $resultCode, $resultCode, $originator, $conversation,
-                ]);
+                $stmt->execute([$originator, $conversation]);
+                if ($stmt->fetchColumn()) {
+                    return $this->processMpesaB2CCallback(['Result' => $result], $headers);
+                }
             }
 
             $source = 'mpesa_result';
@@ -1084,12 +1112,34 @@ class PaymentsAPI extends BaseAPI
                 FILE_APPEND
             );
             $requestId = $validationData['requestId'] ?? '';
-            $customerReference = $validationData['customerReference'] ?? '';
+            $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($validationData['customerReference'] ?? ''));
             $organizationReference = $validationData['organizationReference'] ?? '';
             $creditAccountIdentifier = '';
             $structuredStudentId = 0;
             $structuredStudentName = '';
             $structuredPurpose = '';
+
+            // Validation only runs for KCB's own channels (app, branch,
+            // agents, internet banking). Transport is paid by mobile money
+            // only, so a T-<admission> reference is refused here before the
+            // payer is charged.
+            if ((new ReferenceNormalizer())->purposeFromReference((string) $customerReference) === 'transport') {
+                (new \App\API\Services\UploadService())->writeFile(
+                    $logFile,
+                    $this->timestamp . " - REJECTED: Transport reference '{$customerReference}' on a KCB channel\n\n",
+                    FILE_APPEND
+                );
+                return [
+                    'transactionID' => $requestId,
+                    'statusCode' => '1',
+                    'statusMessage' => 'Transport is paid by M-Pesa only. Use the admission number to pay school fees.',
+                    'CustomerName' => '',
+                    'billAmount' => '0.00',
+                    'currency' => 'KES',
+                    'billType' => 'PARTIAL',
+                    'creditAccountIdentifier' => '',
+                ];
+            }
 
             // Resolve the destination ledger read-only.
             // Validation is a PRE-AUTHORISATION callback: KCB asks whether to
@@ -1128,7 +1178,7 @@ class PaymentsAPI extends BaseAPI
                     'billAmount' => '0.00',
                     'currency' => 'KES',
                     'billType' => 'PARTIAL',
-                    'creditAccountIdentifier' => (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                    'creditAccountIdentifier' => ''
                 ];
             }
 
@@ -1146,7 +1196,7 @@ class PaymentsAPI extends BaseAPI
                     'billAmount' => '0.00',
                     'currency' => 'KES',
                     'billType' => 'PARTIAL',
-                    'creditAccountIdentifier' => $creditAccountIdentifier ?: (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                    'creditAccountIdentifier' => $creditAccountIdentifier
                 ];
             }
             $student = null;
@@ -1186,7 +1236,7 @@ class PaymentsAPI extends BaseAPI
                     'billAmount' => '0.00',
                     'currency' => 'KES',
                     'billType' => 'PARTIAL',
-                    'creditAccountIdentifier' => $creditAccountIdentifier ?: (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                    'creditAccountIdentifier' => $creditAccountIdentifier
                 ];
             }
             if (!in_array($student['status'], ['active', 'enrolled'])) {
@@ -1203,7 +1253,7 @@ class PaymentsAPI extends BaseAPI
                     'billAmount' => '0.00',
                     'currency' => 'KES',
                     'billType' => 'PARTIAL',
-                    'creditAccountIdentifier' => $creditAccountIdentifier ?: (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                    'creditAccountIdentifier' => $creditAccountIdentifier
                 ];
             }
             // billAmount is the amount outstanding for THIS reference, not the
@@ -1261,7 +1311,7 @@ class PaymentsAPI extends BaseAPI
                 'billAmount' => number_format($billAmount, 2, '.', ''),
                 'currency' => 'KES',
                 'billType' => 'PARTIAL',
-                'creditAccountIdentifier' => $creditAccountIdentifier ?: (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                'creditAccountIdentifier' => $creditAccountIdentifier
             ];
             \App\API\Includes\FileLogger::write('payments', [
                 'type' => 'webhook',
@@ -1297,7 +1347,7 @@ class PaymentsAPI extends BaseAPI
                 'billAmount' => '0.00',
                 'currency' => 'KES',
                 'billType' => 'PARTIAL',
-                'creditAccountIdentifier' => $creditAccountIdentifier ?: (defined('KCB_CREDIT_ACCOUNT') ? KCB_CREDIT_ACCOUNT : '')
+                'creditAccountIdentifier' => $creditAccountIdentifier
             ];
         }
 
@@ -1367,6 +1417,17 @@ class PaymentsAPI extends BaseAPI
                 );
                 return ['statusCode' => '1', 'statusMessage' => 'Transfer amount does not match the submitted disbursement'];
             }
+            if ($disbursement['status'] === 'completed'
+                && in_array(strtoupper((string) $status), ['REVERSED', 'FAILED', 'FAILURE', 'DECLINED'], true)) {
+                // KCB reports a reversal of money already confirmed paid. The
+                // payout stays completed until finance confirms the reversal
+                // against the bank statement.
+                $this->db->prepare("INSERT INTO kcb_disbursement_exceptions (disbursement_id,exception_code,reason,status,first_detected_at,last_detected_at) VALUES (?,'reversed_after_success',?,'open',NOW(),NOW()) ON DUPLICATE KEY UPDATE exception_code=VALUES(exception_code),reason=VALUES(reason),status='open',last_detected_at=NOW(),resolved_by=NULL,resolved_at=NULL,resolution_notes=NULL")
+                    ->execute([$disbursement['id'], substr('KCB reported ' . strtoupper((string) $status) . ' after the transfer was confirmed paid. ' . $statusDesc, 0, 500)]);
+                $this->db->prepare("INSERT INTO kcb_disbursement_audit_events (disbursement_id,event_type,previous_status,new_status,details) VALUES (?,'provider_reversal_reported','completed','exception',?)")
+                    ->execute([$disbursement['id'], json_encode(['provider_status' => strtoupper((string) $status), 'transaction_reference' => $transactionRef, 'message' => $statusDesc])]);
+                return ['statusCode' => '0', 'statusMessage' => 'Reversal received and queued for finance review'];
+            }
             if (in_array($disbursement['status'], ['completed', 'failed'], true)) {
                 return [
                     'statusCode' => '0',
@@ -1428,45 +1489,14 @@ class PaymentsAPI extends BaseAPI
                     $charges,
                     $disbursement['id']
                 ]);
-                if (!empty($disbursement['expense_id'])) {
-                    $this->db->prepare("UPDATE expenses SET status = 'paid', paid_at = NOW(), reference_number = ? WHERE id = ?")
-                        ->execute([$transactionRef, $disbursement['expense_id']]);
-                    $this->db->prepare("UPDATE supplier_payment_requests SET status = 'paid', payment_reference = ? WHERE disbursement_id = ?")
-                        ->execute([$transactionRef, $disbursement['id']]);
-                }
-                if (!empty($disbursement['payroll_payout_leg_id'])) {
-                    $legOutcome = (new \App\API\Services\payments\PayrollPayoutService($this->db))
-                        ->applyDisbursementOutcome((int) $disbursement['id']);
-                    $fullyPaid = (bool) ($legOutcome['fully_paid'] ?? false);
-                } elseif (!empty($disbursement['payslip_id'])) {
-                    $this->db->prepare("UPDATE payslips SET payslip_status='paid', payment_status='paid', payment_reference=?, paid_at=NOW(), notes=CONCAT(COALESCE(notes,''), '\nBank transfer success: ', ?) WHERE id=?")
-                        ->execute([$transactionRef, $statusDesc, $disbursement['payslip_id']]);
-                    $this->db->prepare("UPDATE payroll_runs pr JOIN payslips ps ON ps.payroll_month=pr.month AND ps.payroll_year=pr.year SET pr.status=CASE WHEN NOT EXISTS (SELECT 1 FROM payslips x WHERE x.payroll_month=pr.month AND x.payroll_year=pr.year AND x.payment_status <> 'paid') THEN 'paid' ELSE 'processing' END, pr.workflow=CASE WHEN NOT EXISTS (SELECT 1 FROM payslips x WHERE x.payroll_month=pr.month AND x.payroll_year=pr.year AND x.payment_status <> 'paid') THEN 'completed' ELSE 'processing' END WHERE ps.id=?")
-                        ->execute([$disbursement['payslip_id']]);
-                }
-                if (!empty($disbursement['statutory_remittance_attempt_id'])) {
-                    $attemptId = (int) $disbursement['statutory_remittance_attempt_id'];
-                    $this->db->prepare("UPDATE statutory_remittance_attempts SET status = 'paid', provider_reference = ?, completed_at = NOW() WHERE id = ?")
-                        ->execute([$transactionRef, $attemptId]);
-                    $this->db->prepare(
-                        "UPDATE statutory_remittances r
-                         JOIN statutory_remittance_attempts a ON a.remittance_id = r.id
-                         SET r.amount_remitted = r.amount_remitted + a.amount,
-                             r.status = CASE WHEN r.amount_remitted + a.amount >= r.total_deducted THEN 'paid' ELSE 'partial' END,
-                             r.remittance_date = CURDATE()
-                         WHERE a.id = ?"
-                    )->execute([$attemptId]);
-                }
-                if (!empty($disbursement['refund_request_id'])) {
-                    $this->db->prepare("UPDATE parent_refund_requests SET status = 'paid', provider_reference = ?, completed_at = NOW(), updated_at = NOW() WHERE id = ?")
-                        ->execute([$transactionRef, $disbursement['refund_request_id']]);
-                }
+                $disbursement['bank_charges'] = $charges;
+                $fullyPaid = (new \App\API\Services\payments\DisbursementOutcomeService($this->db))
+                    ->settle($disbursement, true, (string) $transactionRef, (string) $statusDesc);
                 // Staff/supplier payment rows live in disbursement_transactions
                 // (already updated above); no separate staff_payments/supplier_payments row exists.
                 $logEntry = "[{$this->timestamp}] KCB TRANSFER SUCCESS: {$disbursement['recipient_name']} - KES {$disbursement['amount']} - Ref: $transactionRef\n";
                 (new \App\API\Services\UploadService())->writeFile($logFile, $logEntry, FILE_APPEND);
                 $this->sendTransferNotification($disbursement, $transactionRef, 'completed', $charges);
-                (new FinancialPostingCoordinator($this->db))->postDisbursement('disbursement', (int)$disbursement['id'], (int)$disbursement['source_financial_account_id'], (string)($disbursement['payment_purpose'] ?: $disbursement['disbursement_type']), (string)$disbursement['amount']);
             } else {
                 $stmt = $this->db->prepare("UPDATE disbursement_transactions SET status = 'failed', provider_status = ?, reconciliation_status = 'confirmed_failure', transaction_ref = ?, result_description = ?, callback_data = ?, failed_at = NOW(), next_status_inquiry_at = NULL, reconciliation_lock_until = NULL WHERE id = ?");
                 $stmt->execute([
@@ -1476,27 +1506,8 @@ class PaymentsAPI extends BaseAPI
                     json_encode($callbackData),
                     $disbursement['id']
                 ]);
-                if (!empty($disbursement['payroll_payout_leg_id'])) {
-                    (new \App\API\Services\payments\PayrollPayoutService($this->db))
-                        ->applyDisbursementOutcome((int) $disbursement['id']);
-                } elseif (!empty($disbursement['payslip_id'])) {
-                    $this->db->prepare("UPDATE payslips SET payment_status='failed', notes=CONCAT(COALESCE(notes,''), '\nBank transfer failed: ', ?) WHERE id=?")
-                        ->execute([$statusDesc, $disbursement['payslip_id']]);
-                }
-                if (!empty($disbursement['expense_id'])) {
-                    $this->db->prepare("UPDATE expenses SET status = 'approved' WHERE id = ? AND status = 'payment_pending'")
-                        ->execute([$disbursement['expense_id']]);
-                    $this->db->prepare("UPDATE supplier_payment_requests SET status = 'failed' WHERE disbursement_id = ?")
-                        ->execute([$disbursement['id']]);
-                }
-                if (!empty($disbursement['statutory_remittance_attempt_id'])) {
-                    $this->db->prepare("UPDATE statutory_remittance_attempts SET status = 'failed', provider_reference = ? WHERE id = ?")
-                        ->execute([$transactionRef, (int) $disbursement['statutory_remittance_attempt_id']]);
-                }
-                if (!empty($disbursement['refund_request_id'])) {
-                    $this->db->prepare("UPDATE parent_refund_requests SET status = 'failed', provider_reference = ?, updated_at = NOW() WHERE id = ?")
-                        ->execute([$transactionRef, $disbursement['refund_request_id']]);
-                }
+                (new \App\API\Services\payments\DisbursementOutcomeService($this->db))
+                    ->settle($disbursement, false, (string) $transactionRef, (string) $statusDesc);
                 // See success path — no legacy staff_payments/supplier_payments rows.
                 $logEntry = "[{$this->timestamp}] KCB TRANSFER FAILED: {$disbursement['recipient_name']} - KES {$disbursement['amount']} - Error: $statusDesc\n";
                 (new \App\API\Services\UploadService())->writeFile($logFile, $logEntry, FILE_APPEND);
@@ -1507,6 +1518,9 @@ class PaymentsAPI extends BaseAPI
             $this->db->prepare("INSERT INTO kcb_disbursement_audit_events (disbursement_id,event_type,previous_status,new_status,details) VALUES (?,'provider_callback',?,?,?)")
                 ->execute([$disbursement['id'], $disbursement['status'], $transferSucceeded ? 'confirmed_success' : 'confirmed_failure', json_encode(['provider_status' => $normalizedStatus, 'transaction_reference' => $transactionRef])]);
             $this->db->commit();
+            if ($transferSucceeded) {
+                $this->postDisbursementJournal($disbursement);
+            }
             if ($fullyPaid && !empty($disbursement['payslip_id']) && ($disbursement['disbursement_type'] ?? '') === 'salary') {
                 (new \App\API\Services\PayrollChildFeeTransferService($this->db))->postForPayslip((int) $disbursement['payslip_id']);
             }
@@ -1525,6 +1539,36 @@ class PaymentsAPI extends BaseAPI
                 'statusCode' => '1',
                 'statusMessage' => 'Internal server error'
             ];
+        }
+    }
+
+    /**
+     * Journals a confirmed payout after its state is committed. A posting
+     * failure (closed period, unmapped purpose) must not undo the recorded
+     * provider outcome; the unposted-disbursement sweep retries it.
+     */
+    private function postDisbursementJournal(array $disbursement): void
+    {
+        try {
+            $coordinator = new FinancialPostingCoordinator($this->db);
+            $coordinator->postDisbursement(
+                'disbursement',
+                (int) $disbursement['id'],
+                (int) $disbursement['source_financial_account_id'],
+                (string) ($disbursement['payment_purpose'] ?: $disbursement['disbursement_type']),
+                (string) $disbursement['amount']
+            );
+            $charges = (float) ($disbursement['bank_charges'] ?? 0);
+            if ($charges > 0) {
+                $coordinator->postBankCharges(
+                    'disbursement_charges',
+                    (int) $disbursement['id'],
+                    (int) $disbursement['source_financial_account_id'],
+                    (string) $charges
+                );
+            }
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[PaymentsAPI] Disbursement ' . (int) $disbursement['id'] . ' journal deferred: ' . $e->getMessage());
         }
     }
 
@@ -1622,7 +1666,7 @@ class PaymentsAPI extends BaseAPI
                 'balance' => $nested['balance'] ?? '',
                 'narration' => $nested['narration'] ?? '',
                 'creditAccountIdentifier' => $nested['creditAccountIdentifier']
-                    ?? ($notificationData['creditAccountIdentifier'] ?? (defined('KCB_COLLECTION_ACCOUNT_IDENTIFIER') ? KCB_COLLECTION_ACCOUNT_IDENTIFIER : '')),
+                    ?? ($notificationData['creditAccountIdentifier'] ?? ''),
                 'organizationShortCode' => '',
                 'tillNumber' => '',
             ];
@@ -1646,7 +1690,7 @@ class PaymentsAPI extends BaseAPI
             );
             $transactionReference = $notificationData['transactionReference'] ?? '';
             $requestId = $notificationData['requestId'] ?? '';
-            $customerReference = $notificationData['customerReference'] ?? '';
+            $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($notificationData['customerReference'] ?? ''));
             $transactionAmount = floatval($notificationData['transactionAmount'] ?? 0);
             $customerName = $notificationData['customerName'] ?? '';
             $customerMobile = $notificationData['customerMobileNumber'] ?? '';
@@ -1667,6 +1711,14 @@ class PaymentsAPI extends BaseAPI
             }
             if (empty($transactionReference) || empty($customerReference) || $transactionAmount <= 0) {
                 throw new \Exception("Missing required fields: TransRef={$transactionReference}, CustRef={$customerReference}, Amount={$transactionAmount}", self::KCB_REJECTION);
+            }
+            // A KCB M-Pesa Express prompt is credited from its result callback
+            // under the M-Pesa receipt. If KCB also notifies that payment, the
+            // same receipt must not be posted a second time.
+            $stkCredited = $this->db->prepare("SELECT id FROM mpesa_transactions WHERE mpesa_code = ? AND status IN ('processed','reconciled') LIMIT 1");
+            $stkCredited->execute([(string) $transactionReference]);
+            if ($stkCredited->fetchColumn()) {
+                return ['transactionID'=>$requestId,'statusCode'=>'0','statusMessage'=>'Notification received successfully (already processed)'];
             }
             if (preg_match('/^(FEE|TRN|U|UC|UNIFORM)-/i', (string)$customerReference) || preg_match('/^T-/i', (string)$customerReference) || (new \App\API\Services\payments\PaymentRoutingService($this->db))->isConfiguredAccount('kcb_buni', $notificationData['creditAccountIdentifier'] ?? null)) {
                 try {
@@ -1913,7 +1965,10 @@ class PaymentsAPI extends BaseAPI
                 try {
                     $routed = (new \App\API\Services\payments\PaymentRoutingService($this->db))->routeIncoming('generic_bank', $webhookData, (string)($webhookData['transactionReference'] ?? $webhookData['transaction_ref'] ?? $webhookData['reference_number'] ?? ''), (float)($webhookData['transactionAmount'] ?? $webhookData['amount'] ?? 0), $webhookData['accountNumber'] ?? $webhookData['account_number'] ?? null, $routingReference);
                     return ['status'=>($routed['status'] ?? '') === 'processed','message'=>($routed['status'] ?? '') === 'processed' ? 'Payment routed successfully' : 'Payment received for manual reconciliation','data'=>$routed];
-                } catch (\Throwable $routingError) { \App\API\Services\Logger::legacyError('[PaymentsAPI] bank routing error: '.$routingError->getMessage()); return ['status'=>true,'message'=>'Payment received for manual reconciliation']; }
+                } catch (\Throwable $routingError) {
+                    \App\API\Services\Logger::legacyError('[PaymentsAPI] bank routing error: '.$routingError->getMessage());
+                    return $this->holdBankDeposit($webhookData, (string) $routingReference, $bankAccount, $routingError->getMessage());
+                }
             }
 
             // Use BankPaymentWebhook's flexible extractors to handle various field names
@@ -2880,14 +2935,39 @@ class PaymentsAPI extends BaseAPI
             ? KCB_CALLBACK_BASE_URL
             : (defined('BASE_URL') ? BASE_URL : '');
         $service = new \App\API\Services\payments\KcbMpesaExpressService();
-        return $service->initiate([
-            'phone_number' => $data['phone'] ?? $data['phone_number'] ?? '',
-            'amount' => $data['amount'] ?? 0,
-            'invoice_number' => $data['invoice_number'] ?? $data['admission_no'] ?? $data['account_reference'] ?? '',
-            'description' => $data['description'] ?? 'School fees',
-            'callback_url' => $data['callback_url'] ?? rtrim($base, '/') . '/api/payments/kcb-notification',
-            'message_id' => $data['message_id'] ?? null,
-        ]);
+        $purpose = strtolower(trim((string) ($data['purpose'] ?? 'fees')));
+        $invoice = trim((string) ($data['invoice_number'] ?? $data['admission_no'] ?? $data['account_reference'] ?? ''));
+        $phone = (string) ($data['phone'] ?? $data['phone_number'] ?? '');
+        try {
+            $route = (new \App\API\Services\payments\CollectionRailResolver($this->db))->candidates($purpose, 0, 'kcb_buni')[0] ?? null;
+            if (!$route) {
+                return $this->errorResponse('No active KCB collection point is configured for ' . $purpose . '.', 422);
+            }
+            $result = $service->initiate([
+                'phone_number' => $phone,
+                'amount' => $data['amount'] ?? 0,
+                'invoice_number' => $invoice,
+                'collection_account' => $route['destination_account_identifier'],
+                'description' => $data['description'] ?? 'School fees',
+                'callback_url' => $data['callback_url'] ?? rtrim($base, '/') . '/api/payments/kcb-mpesa-express-callback',
+                'message_id' => $data['message_id'] ?? null,
+            ]);
+            if (!empty($result['accepted'])) {
+                // Without this row the result callback has nothing to credit.
+                (new MpesaPaymentService())->recordKcbStkRequest(
+                    $invoice,
+                    preg_replace('/\D+/', '', $phone),
+                    (float) ($data['amount'] ?? 0),
+                    (string) ($result['checkout_request_id'] ?? ''),
+                    (string) $route['account_identifier'],
+                    (int) ($route['settlement_financial_account_id'] ?: $route['financial_account_id']),
+                    $result
+                );
+            }
+            return $result;
+        } catch (\Exception $e) {
+            return $this->errorResponse($e->getMessage(), 422);
+        }
     }
 
     public function triggerStkQuery(array $data): array
@@ -2993,47 +3073,21 @@ class PaymentsAPI extends BaseAPI
 
     public function triggerB2B(array $data): array
     {
-        $service = new MpesaPaymentService();
-        return $service->b2bRemitTax(
-            (float) ($data['amount'] ?? 0),
-            $data['receiver_shortcode'] ?? $data['party_b'] ?? $data['partyB'] ?? '',
-            $data['account_reference'] ?? $data['bill_ref_number'] ?? '',
-            $data['remarks'] ?? 'B2B payment'
+        // Ad-hoc B2B bypasses statutory remittance approvals and source-account
+        // checks. Use POST /api/staff/statutory-remittances/{id}/initiate-payment.
+        return $this->errorResponse(
+            'Direct M-Pesa B2B is disabled. Send statutory payments from the remittance screen.',
+            403
         );
     }
 
     public function triggerB2C(array $data): array
     {
-        $service = new MpesaB2CService();
-        $result = $service->sendPayment([
-            'phone'      => $data['phone'] ?? $data['phone_number'] ?? '',
-            'amount'     => (float) ($data['amount'] ?? 0),
-            'command_id' => $data['command_id'] ?? 'BusinessPayment',
-            'remarks'    => $data['remarks'] ?? 'Payment',
-            'occasion'   => $data['occasion'] ?? '',
-            'source_financial_account_id' => (int)($data['source_financial_account_id'] ?? 0),
-            'idempotency_reference' => $data['idempotency_reference'] ?? null,
-            'recipient_id' => $data['recipient_id'] ?? null,
-            'recipient_name' => $data['recipient_name'] ?? null,
-            'disbursement_type' => $data['disbursement_type'] ?? 'salary',
-            'payment_purpose' => $data['payment_purpose'] ?? 'payroll',
-        ]);
-
-        if (($result['status'] ?? '') !== 'success') {
-            return $this->errorResponse(
-                $result['message'] ?? 'B2C payment failed',
-                400
-            );
-        }
-
-        return $this->successResponse(
-            [
-                'transaction_ref' => $result['transaction_ref'] ?? null,
-                'originator_conversation_id' => $result['originator_conversation_id'] ?? null,
-                'callback_urls' => $result['callback_urls'] ?? [],
-                'response' => $result['response'] ?? null,
-            ],
-            $result['message'] ?? 'B2C payment submitted'
+        // Ad-hoc B2C bypasses payroll/supplier/refund approval. Use the
+        // finance payout screens, which reserve a disbursement row first.
+        return $this->errorResponse(
+            'Direct M-Pesa B2C is disabled. Pay staff, suppliers and refunds from their finance payout screens.',
+            403
         );
     }
 

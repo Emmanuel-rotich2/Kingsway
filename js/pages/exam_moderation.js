@@ -61,16 +61,17 @@ const ModerationController = {
         this.populateSelects();
     },
     populateSelects() {
+        // The shell can swap the page out while reference reads are in flight.
         const classEl = document.getElementById('modClassFilter');
-        classEl.innerHTML = '<option value="">All Classes</option>';
-        this.state.classes.forEach(c => {
-            classEl.innerHTML += `<option value="${c.id}">${this.esc(c.name)}</option>`;
-        });
+        if (classEl) {
+            classEl.innerHTML = '<option value="">All Classes</option>'
+                + this.state.classes.map(c => `<option value="${this.esc(c.id)}">${this.esc(c.name)}</option>`).join('');
+        }
         const subjEl = document.getElementById('modSubjectFilter');
-        subjEl.innerHTML = '<option value="">All Subjects</option>';
-        this.state.subjects.forEach(s => {
-            subjEl.innerHTML += `<option value="${s.id}">${this.esc(s.name)}</option>`;
-        });
+        if (subjEl) {
+            subjEl.innerHTML = '<option value="">All Subjects</option>'
+                + this.state.subjects.map(s => `<option value="${this.esc(s.id)}">${this.esc(s.name)}</option>`).join('');
+        }
     },
     setupFilters() {
         document.getElementById('modClassFilter')?.addEventListener('change', () => this.loadPending());
@@ -93,7 +94,8 @@ const ModerationController = {
             this.render();
         } catch (e) {
             console.error('loadPending:', e);
-            document.getElementById('moderationContainer').innerHTML = '<p class="text-danger text-center py-3">Failed to load moderation data.</p>';
+            const container = document.getElementById('moderationContainer');
+            if (container) container.innerHTML = '<p class="text-danger text-center py-3">Failed to load moderation data.</p>';
         }
     },
     render() {

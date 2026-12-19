@@ -26,8 +26,6 @@ class KcbMpesaExpressService
 {
     private $client;
     private $path;
-    private $routeCode;
-    private $operation;
 
     public function __construct(?KcbFundsTransferService $client = null)
     {
@@ -35,8 +33,6 @@ class KcbMpesaExpressService
         $this->path = defined('KCB_MPESA_EXPRESS_PATH')
             ? (string) KCB_MPESA_EXPRESS_PATH . '/stkpush'
             : '/mm/api/request/1.0.0/stkpush';
-        $this->routeCode = defined('KCB_MPESA_ROUTE_CODE') ? (string) KCB_MPESA_ROUTE_CODE : '207';
-        $this->operation = defined('KCB_MPESA_OPERATION') ? (string) KCB_MPESA_OPERATION : 'STKPush';
     }
 
     public function initiate(array $data): array
@@ -60,23 +56,22 @@ class KcbMpesaExpressService
         }
 
         $messageId = substr(preg_replace('/[^A-Za-z0-9_-]/', '', (string) ($data['message_id'] ?? 'KWA' . bin2hex(random_bytes(8)))), 0, 32);
+        // With sharedShortCode the prompt is paid to KCB's paybill 522533, so
+        // the organisation shortcode and passkey stay empty unless a caller
+        // explicitly supplies its own.
         $payload = [
             'phoneNumber' => $phone,
             'amount' => (string) $amount,
-            'invoiceNumber' => substr($invoice, 0, 24),
+            'invoiceNumber' => self::formatInvoice((string) ($data['collection_account'] ?? ''), self::stripAccountPrefix($invoice)),
             'sharedShortCode' => (bool) ($data['shared_short_code'] ?? true),
-            'orgShortCode' => (string) ($data['org_short_code'] ?? (defined('MPESA_SHORTCODE') ? MPESA_SHORTCODE : '')),
-            'orgPassKey' => (string) ($data['org_pass_key'] ?? (defined('MPESA_PASSKEY') ? MPESA_PASSKEY : '')),
+            'orgShortCode' => (string) ($data['org_short_code'] ?? ''),
+            'orgPassKey' => (string) ($data['org_pass_key'] ?? ''),
             'callbackUrl' => $callback,
-            'transactionDescription' => substr(trim((string) ($data['description'] ?? 'School fees')), 0, 13),
+            'transactionDescription' => substr(trim((string) ($data['description'] ?? 'School fees')), 0, 30),
         ];
 
-        $response = $this->client->requestJson($this->path, $payload, [
-            'Access-Control-Allow-Origin: *',
-            'routeCode: ' . $this->routeCode,
-            'operation: ' . $this->operation,
-            'messageId: ' . $messageId,
-        ]);
+        // KCB's specification asks for the Bearer token and JSON body only.
+        $response = $this->client->requestJson($this->path, $payload);
 
         $header = is_array($response['header'] ?? null) ? $response['header'] : [];
         $body = is_array($response['response'] ?? null) ? $response['response'] : [];
@@ -95,6 +90,82 @@ class KcbMpesaExpressService
             'message' => $body['CustomerMessage'] ?? $header['statusDescription'] ?? 'Payment request received. Check your phone.',
             'callback_url' => $callback,
             'response' => $response,
+        ];
+    }
+
+    /** Longest invoiceNumber KCB accepts. */
+    public const INVOICE_MAX_LENGTH = 30;
+
+    /**
+     * KCB's specification formats invoiceNumber as "<KCB account>-<reference>".
+     * The account is the school financial account that the KCB collection
+     * point for the purpose pays into (Payment Integration Settings); parents
+     * only ever use the bare reference (KPS001, T-KPS001). A reference that
+     * already carries the prefix is not prefixed twice, and an over-long value
+     * is refused rather than cut, because a truncated reference would credit
+     * no learner.
+     *
+     * @throws Exception
+     */
+    public static function formatInvoice(string $account, string $reference): string
+    {
+        $account = trim($account);
+        $reference = trim($reference);
+        if ($account !== '' && stripos($reference, $account . '-') === 0) {
+            $reference = substr($reference, strlen($account) + 1);
+        }
+        if ($reference === '') {
+            throw new Exception('A payment reference is required.');
+        }
+        $invoice = $account !== '' ? $account . '-' . $reference : $reference;
+        if (strlen($invoice) > self::INVOICE_MAX_LENGTH) {
+            throw new Exception('The payment reference is too long for M-Pesa Express.');
+        }
+
+        return $invoice;
+    }
+
+    /**
+     * Removes the "<account>-" prefix of invoiceNumber, so a reference KCB
+     * echoes back resolves like the bare reference the parent typed. School
+     * references never start with a run of digits, so a numeric account or
+     * till followed by "-" is always the prefix.
+     */
+    public static function stripAccountPrefix(string $reference): string
+    {
+        $reference = trim($reference);
+
+        return preg_match('/^\d{5,}-(.+)$/', $reference, $m) ? $m[1] : $reference;
+    }
+
+    /**
+     * KCB's result callback uses Safaricom's envelope: Body.stkCallback with
+     * CallbackMetadata.Item as a Name/Value list.
+     *
+     * @return array{merchant_request_id:string, checkout_request_id:string, result_code:?string, result_desc:string, amount:float, receipt:string, phone:string, transaction_date:string}|null
+     */
+    public static function parseResultCallback(array $payload): ?array
+    {
+        $callback = $payload['Body']['stkCallback'] ?? null;
+        if (!is_array($callback)) {
+            return null;
+        }
+        $items = [];
+        foreach ((array) ($callback['CallbackMetadata']['Item'] ?? []) as $item) {
+            if (is_array($item) && isset($item['Name'])) {
+                $items[(string) $item['Name']] = $item['Value'] ?? null;
+            }
+        }
+
+        return [
+            'merchant_request_id' => (string) ($callback['MerchantRequestID'] ?? ''),
+            'checkout_request_id' => (string) ($callback['CheckoutRequestID'] ?? ''),
+            'result_code' => isset($callback['ResultCode']) ? (string) $callback['ResultCode'] : null,
+            'result_desc' => (string) ($callback['ResultDesc'] ?? ''),
+            'amount' => (float) ($items['Amount'] ?? 0),
+            'receipt' => (string) ($items['MpesaReceiptNumber'] ?? ''),
+            'phone' => (string) ($items['PhoneNumber'] ?? ''),
+            'transaction_date' => (string) ($items['TransactionDate'] ?? ''),
         ];
     }
 }
