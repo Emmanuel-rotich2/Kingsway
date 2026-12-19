@@ -23,7 +23,7 @@
         try{await window.API.academic.approveAiSchemeDraft(b.dataset.aiApprove);window.showNotification?.('CBC draft approved for teacher editing','success');await load();}
         catch(e){window.showNotification?.(e.message||'Unable to approve CBC draft','danger');}
       }));
-      return rows;
+      return drafts;
     }catch(e){
       el.innerHTML='<div class="col-12 small text-warning">Assistant drafts are temporarily unavailable.</div>';
       return [];

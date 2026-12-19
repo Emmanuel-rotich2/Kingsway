@@ -99,7 +99,10 @@ class DraftRepository
      * can wait for a slow model: the engine's primary attempt plus its
      * fallback fit inside this, and inside the ticker's 90 s worker call.
      */
-    private const DRAFT_TIMEOUT_SECONDS = 85;
+    // NVIDIA/local drafts routinely take 60–110 s under concurrent ticker
+    // load. Keep this under the realtime worker's long-job window, but above
+    // the observed provider tail so queue jobs do not fail as "did not respond".
+    private const DRAFT_TIMEOUT_SECONDS = 150;
 
     public function create(PDO $pdo, string $workflowId, array $context, array $input, array $metadata = []): array
     {
@@ -343,8 +346,9 @@ class DraftRepository
             }
             $roles = (new OperatorScopeResolver($pdo))->roles($userId);
             $roleIds = array_map(static fn(array $role): int => (int) ($role['id'] ?? 0), $roles);
-            if (!array_intersect([2, 3, 4, 5, 6], $roleIds)) {
-                $scope = (new TeacherCurriculumScopeService($pdo))->resolve($userId, $roleIds);
+            $curriculum = new TeacherCurriculumScopeService($pdo);
+            if (!$curriculum->hasAcademicLeadershipRole($roles)) {
+                $scope = $curriculum->resolve($userId, $roleIds);
                 if (!self::curriculumScopeContains($scope, (int) $metadata['learning_area_id'], (string) $metadata['grade_level'])) {
                     throw new DomainException('The scheme is no longer within your curriculum assignment.', 403);
                 }
@@ -358,7 +362,8 @@ class DraftRepository
             }
             $roles = (new OperatorScopeResolver($pdo))->roles($userId);
             $roleIds = array_map(static fn(array $role): int => (int) ($role['id'] ?? 0), $roles);
-            if (!array_intersect([2, 3, 4, 5, 6], $roleIds)) {
+            $curriculum = new TeacherCurriculumScopeService($pdo);
+            if (!$curriculum->hasAcademicLeadershipRole($roles)) {
                 $staffId = StaffRecordsService::staffIdForUserId($pdo, $userId, true);
                 $check = $pdo->prepare('SELECT 1 FROM vw_teacher_effective_stream_learning_areas WHERE staff_id = ? AND academic_year_class_stream_learning_area_id = ? LIMIT 1');
                 $check->execute([(int) $staffId, $subjectId]);
@@ -382,7 +387,8 @@ class DraftRepository
             }
             $roles = (new OperatorScopeResolver($pdo))->roles($userId);
             $roleIds = array_map(static fn(array $role): int => (int) ($role['id'] ?? 0), $roles);
-            if (!array_intersect([2, 3, 4, 5, 6], $roleIds)) {
+            $curriculum = new TeacherCurriculumScopeService($pdo);
+            if (!$curriculum->hasAcademicLeadershipRole($roles)) {
                 $staffId = StaffRecordsService::staffIdForUserId($pdo, $userId, true);
                 if (!$staffId || (int) $row['teacher_id'] !== $staffId) {
                     throw new DomainException('The scheme is no longer within your teaching assignment.', 403);
@@ -408,8 +414,9 @@ class DraftRepository
             }
             $roles = (new OperatorScopeResolver($pdo))->roles($userId);
             $roleIds = array_map(static fn(array $role): int => (int) ($role['id'] ?? 0), $roles);
-            if (!array_intersect([2, 3, 4, 5, 6], $roleIds)) {
-                $scope = (new TeacherCurriculumScopeService($pdo))->resolve($userId, $roleIds);
+            $curriculum = new TeacherCurriculumScopeService($pdo);
+            if (!$curriculum->hasAcademicLeadershipRole($roles)) {
+                $scope = $curriculum->resolve($userId, $roleIds);
                 $areaId = (int) ($row['learning_area_id'] ?? 0);
                 $grade = strtolower(trim((string) ($row['grade_level'] ?? '')));
                 if (!self::curriculumScopeContains($scope, $areaId, $grade)) {
