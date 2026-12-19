@@ -37,9 +37,54 @@ class ParentRefundService
     /** Whether a refund request moved out of pending_approval (approve/reject). */
     public function setRefundStatus(int $id, string $status, int $actorId): bool
     {
+        if ($status === 'cancelled') {
+            return $this->cancel($id);
+        }
         $stmt = $this->db->prepare("UPDATE parent_refund_requests SET status = ?, approved_by = ? WHERE id = ? AND status = 'pending_approval'");
         $stmt->execute([$status, $actorId, $id]);
         return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Cancels a refund that is not with a provider and returns any credit
+     * reserved for it. A failed bank refund can instead be retried from the
+     * KCB reconciliation queue, which keeps the reservation.
+     */
+    public function cancel(int $id): bool
+    {
+        $this->db->beginTransaction();
+        try {
+            $stmt = $this->db->prepare("SELECT status, fee_credit_note_id, credit_reserved_amount, disbursement_id FROM parent_refund_requests WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $request = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$request || !in_array($request['status'], ['pending_approval', 'approved', 'failed'], true)) {
+                $this->db->rollBack();
+                return false;
+            }
+            if (!empty($request['disbursement_id'])) {
+                $live = $this->db->prepare("SELECT COUNT(*) FROM disbursement_transactions WHERE refund_request_id = ? AND status IN ('pending','timeout','completed')");
+                $live->execute([$id]);
+                if ((int) $live->fetchColumn() > 0) {
+                    $this->db->rollBack();
+                    return false;
+                }
+            }
+            $reserved = (float) $request['credit_reserved_amount'];
+            if ($reserved > 0) {
+                $this->db->prepare(
+                    "UPDATE fee_credit_notes
+                     SET applied_amount = GREATEST(0, applied_amount - ?),
+                         status = IF(GREATEST(0, applied_amount - ?) <= 0.009, 'available', 'partially_applied')
+                     WHERE id = ?"
+                )->execute([$reserved, $reserved, (int) $request['fee_credit_note_id']]);
+            }
+            $this->db->prepare("UPDATE parent_refund_requests SET status = 'cancelled', credit_reserved_amount = 0, updated_at = NOW() WHERE id = ?")->execute([$id]);
+            $this->db->commit();
+            return true;
+        } catch (\Throwable $e) {
+            if ($this->db->inTransaction()) $this->db->rollBack();
+            throw $e;
+        }
     }
 
     /** All verified payout accounts for one parent. */
@@ -77,8 +122,11 @@ class ParentRefundService
         $stmt->execute([$creditId]);
         $credit = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$credit) throw new RuntimeException('Available fee credit or primary parent not found.');
-        $amount = (float) ($data['amount'] ?? $credit['remaining_amount']);
-        if ($amount <= 0 || $amount > (float) $credit['remaining_amount'] + 0.01) throw new RuntimeException('Refund amount exceeds the available credit.');
+        $open = $this->db->prepare("SELECT COALESCE(SUM(amount), 0) FROM parent_refund_requests WHERE fee_credit_note_id = ? AND status IN ('pending_approval','approved')");
+        $open->execute([$creditId]);
+        $available = (float) $credit['remaining_amount'] - (float) $open->fetchColumn();
+        $amount = (float) ($data['amount'] ?? $available);
+        if ($amount <= 0 || $amount > $available + 0.01) throw new RuntimeException('Refund amount exceeds the available credit.');
         $accountId = (int) ($data['parent_payment_account_id'] ?? 0);
         $account = $this->verifiedAccount((int) $credit['parent_id'], $accountId);
         if (!$account) throw new RuntimeException('Select a verified parent payment account.');
@@ -92,29 +140,46 @@ class ParentRefundService
 
     public function submit(int $requestId, int $userId): array
     {
-        $stmt = $this->db->prepare("SELECT r.*, a.provider, a.phone_number, a.bank_name, a.bank_code, a.account_name, a.account_number, sf.account_identifier AS source_account_identifier FROM parent_refund_requests r JOIN parent_payment_accounts a ON a.id = r.parent_payment_account_id JOIN " . ReadReplicaService::qualifiedRef("school_financial_accounts") . " sf ON sf.id = r.source_financial_account_id WHERE r.id = ? AND r.status = 'approved' AND a.active = 1 AND a.verification_status = 'verified' AND sf.status='active' LIMIT 1");
-        $stmt->execute([$requestId]);
-        $request = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$request) throw new RuntimeException('Refund must be approved and have a verified active destination.');
-        $this->db->prepare("UPDATE parent_refund_requests SET status = 'processing' WHERE id = ?")->execute([$requestId]);
+        // Claim the request and reserve its credit atomically, so a double
+        // click or a parallel submit cannot pay the same credit twice.
+        $this->db->beginTransaction();
+        try {
+            $stmt = $this->db->prepare("SELECT r.*, a.provider, a.phone_number, a.bank_name, a.bank_code, a.account_name, a.account_number, sf.account_identifier AS source_account_identifier FROM parent_refund_requests r JOIN parent_payment_accounts a ON a.id = r.parent_payment_account_id JOIN school_financial_accounts sf ON sf.id = r.source_financial_account_id WHERE r.id = ? AND r.status = 'approved' AND a.active = 1 AND a.verification_status = 'verified' AND sf.status='active' LIMIT 1 FOR UPDATE");
+            $stmt->execute([$requestId]);
+            $request = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$request) throw new RuntimeException('Refund must be approved and have a verified active destination.');
+            $this->financialAccounts->requireFor((int) $request['source_financial_account_id'], 'refunds', $request['provider'] === 'mpesa' ? 'mpesa_b2c' : 'buni_transfer', true, $userId);
+            $credit = $this->db->prepare("SELECT remaining_amount FROM fee_credit_notes WHERE id = ? FOR UPDATE");
+            $credit->execute([(int) $request['fee_credit_note_id']]);
+            if ((float) $credit->fetchColumn() < (float) $request['amount'] - 0.01) {
+                throw new RuntimeException('The fee credit no longer covers this refund.');
+            }
+            $this->db->prepare("UPDATE fee_credit_notes SET applied_amount = applied_amount + ?, status = IF(credit_amount - (applied_amount + ?) <= 0.009, 'refunded', 'partially_applied') WHERE id = ?")
+                ->execute([(float) $request['amount'], (float) $request['amount'], (int) $request['fee_credit_note_id']]);
+            $this->db->prepare("UPDATE parent_refund_requests SET status = 'processing', credit_reserved_amount = amount, updated_at = NOW() WHERE id = ?")->execute([$requestId]);
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            if ($this->db->inTransaction()) $this->db->rollBack();
+            throw $e;
+        }
+
         if ($request['provider'] === 'mpesa') {
-            $result = $this->mpesa->sendPayment(['phone' => $request['phone_number'], 'amount' => (float) $request['amount'], 'command_id' => 'BusinessPayment', 'remarks' => 'Parent fee refund', 'occasion' => 'Fee refund', 'recipient_id' => $request['parent_id'], 'recipient_name' => $request['account_name'], 'disbursement_type' => 'refund', 'payment_purpose' => 'refunds', 'source_financial_account_id' => (int) $request['source_financial_account_id'], 'idempotency_reference' => 'REFUND-' . $requestId, 'refund_request_id' => $requestId]);
-            $find = $this->db->prepare("SELECT id FROM disbursement_transactions WHERE conversation_id = ? OR originator_conversation_id = ? ORDER BY id DESC LIMIT 1");
-            $find->execute([$result['transaction_ref'] ?? null, $result['originator_conversation_id'] ?? null]);
-            $disbursementId = (int) ($find->fetchColumn() ?: 0);
-            $this->db->prepare("UPDATE parent_refund_requests SET provider_reference = ?, disbursement_id = ? WHERE id = ?")->execute([$result['transaction_ref'] ?? null, $disbursementId ?: null, $requestId]);
-            return ['status' => in_array($result['status'] ?? '', ['success','pending'], true) ? 'processing' : 'failed', 'provider_reference' => $result['transaction_ref'] ?? null];
+            $result = $this->mpesa->sendPayment(['phone' => $request['phone_number'], 'amount' => (float) $request['amount'], 'command_id' => 'BusinessPayment', 'remarks' => 'Parent fee refund', 'occasion' => 'Fee refund', 'recipient_id' => $request['parent_id'], 'recipient_name' => $request['account_name'], 'disbursement_type' => 'refund', 'payment_purpose' => 'refunds', 'source_financial_account_id' => (int) $request['source_financial_account_id'], 'idempotency_reference' => 'REFUND-' . $requestId, 'refund_request_id' => $requestId, 'actor_user_id' => $userId]);
+            $disbursementId = (int) ($result['disbursement_id'] ?? 0);
+            $inFlight = in_array($result['status'] ?? '', ['success', 'pending'], true);
+            $this->db->prepare("UPDATE parent_refund_requests SET status = ?, provider_reference = ?, disbursement_id = ? WHERE id = ?")
+                ->execute([$inFlight ? 'processing' : 'failed', $result['transaction_ref'] ?? null, $disbursementId ?: null, $requestId]);
+            return ['status' => $inFlight ? 'processing' : 'failed', 'provider_reference' => $result['transaction_ref'] ?? null, 'message' => $result['message'] ?? null];
         }
         $reference = strtoupper(substr('REF' . bin2hex(random_bytes(5)), 0, 12));
-        $insert = $this->db->prepare("INSERT INTO disbursement_transactions (disbursement_type, payment_purpose, refund_request_id, source_financial_account_id, idempotency_reference, recipient_id, recipient_type, recipient_name, amount, account_number, bank_code, bank_name, channel, status) VALUES ('refund', 'refunds', ?, ?, ?, ?, 'parent', ?, ?, ?, ?, ?, 'kcb_bank', 'pending')");
-        $insert->execute([$requestId, (int) $request['source_financial_account_id'], 'REFUND-' . $requestId, $request['parent_id'], $request['account_name'], $request['amount'], $request['account_number'], $request['bank_code'], $request['bank_name']]);
+        $insert = $this->db->prepare("INSERT INTO disbursement_transactions (disbursement_type, payment_purpose, refund_request_id, source_financial_account_id, idempotency_reference, recipient_id, recipient_type, recipient_name, amount, account_number, bank_code, bank_name, channel, status, submitted_by, approved_by, approved_at, released_at) VALUES ('refund', 'refunds', ?, ?, ?, ?, 'parent', ?, ?, ?, ?, ?, 'kcb_bank', 'pending', ?, ?, NOW(), NOW())");
+        $insert->execute([$requestId, (int) $request['source_financial_account_id'], 'REFUND-' . $requestId, $request['parent_id'], $request['account_name'], $request['amount'], $request['account_number'], $request['bank_code'], $request['bank_name'], $userId ?: null, $request['approved_by'] ?: null]);
         $disbursementId = (int) $this->db->lastInsertId();
         $result = $this->kcb->transferFunds(['account_number' => $request['account_number'], 'bank_name' => $request['bank_name'], 'bank_code' => $request['bank_code'], 'amount' => (float) $request['amount'], 'narration' => 'Parent fee refund', 'beneficiary_name' => $request['account_name'], 'transaction_reference' => $reference, 'debit_account_number' => $request['source_account_identifier'], 'source_financial_account_id' => (int) $request['source_financial_account_id'], 'idempotency_reference' => 'REFUND-' . $requestId]);
-        $accepted = in_array($result['status'] ?? '', ['success','pending'], true);
-        $this->db->prepare("UPDATE disbursement_transactions SET request_id = ?, transaction_ref = ?, status = ?, reconciliation_status = ?, next_status_inquiry_at = IF(? = 'pending', DATE_ADD(NOW(), INTERVAL 2 MINUTE), NULL), result_description = ?, callback_data = ? WHERE id = ?")->execute([$result['request_id'] ?? null, $result['transaction_ref'] ?? $reference, $accepted ? 'pending' : 'failed', $accepted ? 'awaiting_callback' : 'manual_review', $accepted ? 'pending' : 'failed', $result['message'] ?? null, json_encode($result), $disbursementId]);
-        if (!$accepted) (new KcbTransferReconciliationService($this->db, $this->kcb))->flagSubmissionException($disbursementId, (string) ($result['message'] ?? 'Submission failed.'));
-        $this->db->prepare("UPDATE parent_refund_requests SET status = ?, provider_reference = ?, disbursement_id = ? WHERE id = ?")->execute([$accepted ? 'processing' : 'failed', $result['transaction_ref'] ?? $reference, $disbursementId, $requestId]);
-        return ['status' => $accepted ? 'processing' : 'failed', 'provider_reference' => $result['transaction_ref'] ?? $reference];
+        $outcome = (new KcbTransferReconciliationService($this->db, $this->kcb))->recordSubmission($disbursementId, $result, $reference, $userId);
+        $inFlight = $outcome !== 'failed';
+        $this->db->prepare("UPDATE parent_refund_requests SET status = ?, provider_reference = ?, disbursement_id = ? WHERE id = ?")->execute([$inFlight ? 'processing' : 'failed', $result['transaction_ref'] ?? $reference, $disbursementId, $requestId]);
+        return ['status' => $inFlight ? 'processing' : 'failed', 'provider_reference' => $result['transaction_ref'] ?? $reference, 'message' => $result['message'] ?? null];
     }
 
     private function verifiedAccount(int $parentId, int $accountId): ?array

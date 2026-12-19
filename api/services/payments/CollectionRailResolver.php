@@ -86,6 +86,7 @@ class CollectionRailResolver
      *     collection_product:?string,
      *     financial_account_id:int,
      *     settlement_financial_account_id:?int,
+     *     destination_account_identifier:string,
      *     priority:int
      * }>
      */
@@ -93,10 +94,12 @@ class CollectionRailResolver
     {
         $sql = "SELECT r.id, r.priority, r.account_identifier, r.collection_product,
                        r.financial_account_id, r.settlement_financial_account_id,
+                       COALESCE(s.account_identifier, a.account_identifier) AS destination_account_identifier,
                        p.code AS provider_code
                   FROM payment_collection_routes r
                   JOIN payment_providers p ON p.id = r.provider_id AND p.active = 1
                   JOIN school_financial_accounts a ON a.id = r.financial_account_id AND a.status = 'active'
+                  LEFT JOIN school_financial_accounts s ON s.id = r.settlement_financial_account_id
                  WHERE r.active = 1 AND r.purpose = ?";
         $params = [$purpose];
 
@@ -146,6 +149,7 @@ class CollectionRailResolver
                 'settlement_financial_account_id' => $row['settlement_financial_account_id'] !== null
                     ? (int) $row['settlement_financial_account_id']
                     : null,
+                'destination_account_identifier' => (string) ($row['destination_account_identifier'] ?? ''),
                 'priority' => (int) $row['priority'],
             ];
         }

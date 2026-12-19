@@ -148,6 +148,23 @@ final class FinancialPostingCoordinator
         ], $actorUserId);
     }
 
+    /**
+     * Provider bank charges deducted from the school account on a confirmed
+     * payout. Posted separately from the principal so a zero-charge transfer
+     * does not open an empty journal.
+     */
+    public function postBankCharges(string $sourceType, int $sourceId, int $financialAccountId, string $amount, int $actorUserId = 0): array
+    {
+        if ((float) $amount <= 0) {
+            return ['status' => 'skipped', 'reason' => 'no_charges'];
+        }
+        $source = $this->sourceAccount($financialAccountId);
+        return $this->journals->post($sourceType, $sourceId, 'bank_charges', 'Bank charges on payout', [
+            ['account_code' => '520001', 'debit' => $amount, 'description' => 'Bank transfer charges'],
+            ['account_code' => $source['ledger_code'], 'credit' => $amount, 'description' => 'Charges from ' . $source['account_name']],
+        ], $actorUserId);
+    }
+
     private function sourceAccount(int $id): array
     {
         // Ledger posting is a strong-consistency decision on the money path: a

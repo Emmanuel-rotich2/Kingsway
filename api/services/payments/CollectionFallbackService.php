@@ -189,7 +189,7 @@ final class CollectionFallbackService
                     'phone_number' => $phone,
                     'amount' => $amount,
                     'invoice_number' => $reference,
-                    'purpose' => $purpose,
+                    'collection_account' => (string) ($candidate['destination_account_identifier'] ?? ''),
                     'description' => $description,
                     'callback_url' => $callback,
                     'shared_short_code' => (bool) ($context['shared_short_code'] ?? true),

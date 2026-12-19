@@ -3047,6 +3047,23 @@ return $this->badRequest('An internal error occurred.');
         }
     }
 
+    /** POST /api/staff/statutory-remittances/{id}/approve — Director approval before send. */
+    public function postStatutoryRemittanceApprove($id = null, $data = [], $segments = [])
+    {
+        if (!$this->access->authenticated()) return $this->unauthorized('Authentication required');
+        if ($denied = $this->guardStaffDomain('staff.payroll.manage', ['director', 'system administrator'])) return $denied;
+        $remittanceId = (int) ($id ?? $data['id'] ?? 0);
+        if (!$remittanceId) return $this->badRequest('Remittance ID required');
+        try {
+            $result = ($this->contract('App\API\Services\payments\StatutoryRemittanceService', $this->db))
+                ->approve($remittanceId, (int) $this->getUserId());
+            return $this->success($result, 'Statutory remittance approved for payment');
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[StaffController] approve statutory remittance: ' . $e->getMessage());
+            return $this->badRequest($e->getMessage());
+        }
+    }
+
     /** POST /api/staff/statutory-remittances/{id}/initiate-payment */
     public function postStatutoryRemittancePayment($id = null, $data = [], $segments = [])
     {
@@ -3055,7 +3072,7 @@ return $this->badRequest('An internal error occurred.');
         $remittanceId = (int) ($id ?? $data['id'] ?? 0);
         if (!$remittanceId || empty($data['agency_account_id'])) return $this->badRequest('Remittance ID and agency_account_id are required');
         try {
-            $result = ($this->contract('App\API\Services\payments\StatutoryRemittanceService', $this->db))->initiate($remittanceId, (int) $this->access->staffId(), $data);
+            $result = ($this->contract('App\API\Services\payments\StatutoryRemittanceService', $this->db))->initiate($remittanceId, (int) $this->getUserId(), $data);
             return $this->success($result, 'Statutory payment submitted for confirmation');
         } catch (\Throwable $e) {
             \App\API\Services\Logger::legacyError('[StaffController] initiate statutory payment: ' . $e->getMessage());

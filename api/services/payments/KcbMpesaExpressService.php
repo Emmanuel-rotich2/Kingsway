@@ -62,7 +62,7 @@ class KcbMpesaExpressService
         $payload = [
             'phoneNumber' => $phone,
             'amount' => (string) $amount,
-            'invoiceNumber' => self::invoiceNumber($invoice, (string) ($data['purpose'] ?? 'fees')),
+            'invoiceNumber' => self::formatInvoice((string) ($data['collection_account'] ?? ''), self::stripAccountPrefix($invoice)),
             'sharedShortCode' => (bool) ($data['shared_short_code'] ?? true),
             'orgShortCode' => (string) ($data['org_short_code'] ?? ''),
             'orgPassKey' => (string) ($data['org_pass_key'] ?? ''),
@@ -97,22 +97,16 @@ class KcbMpesaExpressService
     public const INVOICE_MAX_LENGTH = 30;
 
     /**
-     * KCB's specification formats invoiceNumber as "<KCB till>-<reference>".
-     * Parents only ever use the bare reference (ADM0001, T-ADM0001); the
-     * account part is added here when one is configured for the purpose, and
-     * the bare reference is sent when none is. A reference that already
-     * carries the prefix is not prefixed twice, and an over-long value is
-     * refused rather than cut, because a truncated reference would credit no
-     * learner.
+     * KCB's specification formats invoiceNumber as "<KCB account>-<reference>".
+     * The account is the school financial account that the KCB collection
+     * point for the purpose pays into (Payment Integration Settings); parents
+     * only ever use the bare reference (KPS001, T-KPS001). A reference that
+     * already carries the prefix is not prefixed twice, and an over-long value
+     * is refused rather than cut, because a truncated reference would credit
+     * no learner.
      *
      * @throws Exception
      */
-    public static function invoiceNumber(string $reference, string $purpose): string
-    {
-        return self::formatInvoice(self::collectionAccount($purpose), self::stripAccountPrefix($reference));
-    }
-
-    /** @throws Exception */
     public static function formatInvoice(string $account, string $reference): string
     {
         $account = trim($account);
@@ -131,37 +125,17 @@ class KcbMpesaExpressService
         return $invoice;
     }
 
-    /** The KCB account or till that receives prompts for one purpose. */
-    public static function collectionAccount(string $purpose): string
-    {
-        $fees = defined('KCB_STK_FEES_ACCOUNT') ? trim((string) KCB_STK_FEES_ACCOUNT) : '';
-        switch (strtolower(trim($purpose))) {
-            case 'transport':
-                return defined('KCB_STK_TRANSPORT_ACCOUNT') ? trim((string) KCB_STK_TRANSPORT_ACCOUNT) : '';
-            case 'uniforms':
-            case 'uniform':
-                $uniforms = defined('KCB_STK_UNIFORMS_ACCOUNT') ? trim((string) KCB_STK_UNIFORMS_ACCOUNT) : '';
-                return $uniforms !== '' ? $uniforms : $fees;
-            default:
-                return $fees;
-        }
-    }
-
     /**
-     * Removes a configured "<account>-" prefix, so a reference KCB echoes back
-     * from invoiceNumber resolves like the bare reference the parent typed.
+     * Removes the "<account>-" prefix of invoiceNumber, so a reference KCB
+     * echoes back resolves like the bare reference the parent typed. School
+     * references never start with a run of digits, so a numeric account or
+     * till followed by "-" is always the prefix.
      */
     public static function stripAccountPrefix(string $reference): string
     {
         $reference = trim($reference);
-        foreach (['fees', 'transport', 'uniforms'] as $purpose) {
-            $account = self::collectionAccount($purpose);
-            if ($account !== '' && stripos($reference, $account . '-') === 0) {
-                return substr($reference, strlen($account) + 1);
-            }
-        }
 
-        return $reference;
+        return preg_match('/^\d{5,}-(.+)$/', $reference, $m) ? $m[1] : $reference;
     }
 
     /**

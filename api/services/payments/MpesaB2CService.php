@@ -77,6 +77,7 @@ class MpesaB2CService
                         'transaction_ref' => $row['transaction_ref'],
                         'request_id' => $row['request_id'],
                         'payroll_payout_leg_id' => $row['payroll_payout_leg_id'] ?: null,
+                        'disbursement_id' => (int) $row['id'],
                         'response' => null,
                     ];
                 }
@@ -154,6 +155,7 @@ class MpesaB2CService
                     'transaction_ref' => $row['transaction_ref'] ?? null,
                     'request_id' => $row['request_id'] ?? null,
                     'payroll_payout_leg_id' => $row['payroll_payout_leg_id'] ?? null,
+                    'disbursement_id' => $reservedTransactionId,
                     'response' => null,
                 ];
             }
@@ -193,6 +195,7 @@ class MpesaB2CService
                     'message' => 'M-Pesa payment outcome requires reconciliation.',
                     'transaction_ref' => null,
                     'originator_conversation_id' => $originatorId,
+                    'disbursement_id' => $reservedTransactionId,
                     'response' => null,
                 ];
             }
@@ -227,6 +230,7 @@ class MpesaB2CService
                     'message' => $description,
                     'transaction_ref' => null,
                     'originator_conversation_id' => $responseOriginatorId,
+                    'disbursement_id' => $reservedTransactionId,
                     'response' => $response,
                 ];
             }
@@ -257,6 +261,7 @@ class MpesaB2CService
                 'message' => 'Payment request sent successfully',
                 'transaction_ref' => $conversationId,
                 'originator_conversation_id' => $responseOriginatorId,
+                'disbursement_id' => $reservedTransactionId,
                 'callback_urls' => [
                     'queue_timeout_url' => $payload['QueueTimeOutURL'],
                     'result_url' => $payload['ResultURL'],
@@ -282,6 +287,7 @@ class MpesaB2CService
                     'message' => 'M-Pesa payment outcome requires reconciliation.',
                     'transaction_ref' => null,
                     'originator_conversation_id' => $originatorId ?: null,
+                    'disbursement_id' => $reservedTransactionId,
                     'response' => null,
                 ];
             }
@@ -340,6 +346,7 @@ class MpesaB2CService
             "INSERT INTO disbursement_transactions
                 (disbursement_type, payment_purpose, source_financial_account_id,
                  payroll_id, payslip_id, payroll_payout_leg_id,
+                 expense_id, refund_request_id, statutory_remittance_attempt_id,
                  recipient_id, recipient_type, recipient_name, amount, currency,
                  idempotency_reference, phone_number, channel,
                  originator_conversation_id, status, reconciliation_status,
@@ -347,6 +354,7 @@ class MpesaB2CService
                  submitted_by, approved_by, approved_at, released_at, created_at)
              VALUES (:disbursement_type, :payment_purpose, :source_account_id,
                      :payroll_id, :payslip_id, :payout_leg_id,
+                     :expense_id, :refund_request_id, :statutory_attempt_id,
                      :recipient_id, :recipient_type, :recipient_name, :amount, 'KES',
                      :idempotency_reference, :phone_number, 'mpesa_b2c',
                      :originator_conversation_id, 'pending', 'awaiting_callback',
@@ -362,9 +370,12 @@ class MpesaB2CService
                 'payroll_id' => $data['payroll_id'] ?? null,
                 'payslip_id' => $data['payslip_id'] ?? null,
                 'payout_leg_id' => $data['payroll_payout_leg_id'] ?? null,
+                'expense_id' => $data['expense_id'] ?? null,
+                'refund_request_id' => $data['refund_request_id'] ?? null,
+                'statutory_attempt_id' => $data['statutory_remittance_attempt_id'] ?? null,
                 'recipient_id' => $data['recipient_id'] ?? null,
                 'recipient_type' => $data['recipient_type']
-                    ?? (($data['disbursement_type'] ?? '') === 'refund' ? 'parent' : 'staff'),
+                    ?? (['refund' => 'parent', 'supplier' => 'supplier'][$data['disbursement_type'] ?? ''] ?? 'staff'),
                 'recipient_name' => $data['recipient_name'] ?? null,
                 'amount' => $amount,
                 'idempotency_reference' => $idempotency !== '' ? $idempotency : null,

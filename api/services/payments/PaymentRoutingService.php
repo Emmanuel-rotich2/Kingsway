@@ -54,10 +54,15 @@ class PaymentRoutingService
             // arrives with no purpose at all. Admission numbers are reusable
             // parent-facing references, so a match on an active learner is a
             // fee payment — the same reading the legacy bank and Buni paths
-            // give it. A reference that matches no learner keeps no purpose
+            // give it. FEE-<admission> is the explicit alias of the same
+            // reading. A reference that matches no learner keeps no purpose
             // and is rejected below rather than misallocated.
+            $admissionLookup = $rawReference;
+            if ($purpose === 'fees' && preg_match('/^FEE-(.+)$/i', $reference, $feeMatch)) {
+                $admissionLookup = trim((string) $feeMatch[1]);
+            }
             $student=$this->db->prepare('SELECT id FROM students WHERE admission_no=? AND status IN ("active","enrolled") LIMIT 1');
-            $student->execute([$rawReference]);
+            $student->execute([$admissionLookup]);
             $studentId=(int)$student->fetchColumn();
             if ($studentId) { $purpose='fees'; $referenceRow=['id'=>0,'student_id'=>$studentId,'purpose'=>'fees']; }
         }
@@ -71,9 +76,27 @@ class PaymentRoutingService
                 $admission = trim((string)preg_replace('/^TRN-/i', '', $reference));
                 $s=$this->db->prepare('SELECT id FROM students WHERE admission_no=? AND status IN ("active","enrolled") LIMIT 1'); $s->execute([$admission]); $studentId=(int)$s->fetchColumn();
                 if ($studentId) {
-                    $e=$this->db->prepare("SELECT e.id FROM " . ReadReplicaService::qualifiedRef("student_transport_entitlements") . " e JOIN transport_entitlement_periods p ON p.id=e.period_id WHERE e.student_id=? AND e.entitlement_status='active' AND p.period_start<=CURDATE() AND p.period_end>=CURDATE() ORDER BY DATEDIFF(p.period_end,p.period_start) ASC,e.id DESC LIMIT 1"); $e->execute([$studentId]); $entitlementId=(int)$e->fetchColumn();
+                    $dup=$this->db->prepare("SELECT id FROM transport_entitlement_payments WHERE provider_reference=? LIMIT 1");
+                    $dup->execute([$providerTransactionId]);
+                    if ($dup->fetchColumn()) {
+                        return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId,'duplicate'=>true];
+                    }
+                    $e=$this->db->prepare("SELECT e.id, e.amount_due, COALESCE((SELECT SUM(a.amount) FROM transport_entitlement_payment_allocations a JOIN transport_entitlement_payments p ON p.id=a.payment_id AND p.payment_status='confirmed' WHERE a.entitlement_id=e.id),0) AS paid FROM " . ReadReplicaService::qualifiedRef("student_transport_entitlements") . " e JOIN transport_entitlement_periods p ON p.id=e.period_id WHERE e.student_id=? AND e.entitlement_status='active' AND p.period_start<=CURDATE() AND p.period_end>=CURDATE() ORDER BY DATEDIFF(p.period_end,p.period_start) ASC,e.id DESC LIMIT 1"); $e->execute([$studentId]); $ent=$e->fetch(PDO::FETCH_ASSOC);
+                    $entitlementId=(int)($ent['id'] ?? 0);
+                    $remaining = $ent ? max(0, (float)$ent['amount_due'] - (float)$ent['paid']) : 0;
                     $financialAccountId = $this->accountFinancialId($providerId, $accountIdentifier, 'transport');
-                    if ($entitlementId && $financialAccountId && (new TransportPaymentService($this->db))->reconcileEntitlement($entitlementId,$studentId,$amount,$providerCode,$providerTransactionId,$financialAccountId)) return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId];
+                    if ($entitlementId && $financialAccountId) {
+                        if ($amount > $remaining + 0.01) {
+                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','Transport payment exceeds the active entitlement balance',$payload);
+                        }
+                        try {
+                            if ((new TransportPaymentService($this->db))->reconcileEntitlement($entitlementId,$studentId,$amount,$providerCode,$providerTransactionId,$financialAccountId)) {
+                                return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId];
+                            }
+                        } catch (\Throwable $error) {
+                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport',$error->getMessage(),$payload);
+                        }
+                    }
                 }
             }
             return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,$purpose ?: 'unknown',$rawReference ? 'Reference is not registered' : 'Payment has no routable reference or account',$payload);
@@ -85,10 +108,18 @@ class PaymentRoutingService
         if ($routePurpose && $routePurpose !== $purpose) return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'conflict','Routing conflict',$payload);
         $feePaymentId=null;
         if ($purpose==='transport') {
-            $ok=(new TransportPaymentService($this->db))->reconcileIntentReference($reference,$amount,$providerCode,$providerTransactionId);
+            try {
+                $ok=(new TransportPaymentService($this->db))->reconcileIntentReference($reference,$amount,$providerCode,$providerTransactionId);
+            } catch (\Throwable $error) {
+                return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport',$error->getMessage(),$payload);
+            }
             if (!$ok) return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','Transport reference has no active payment intent',$payload);
         } elseif ($purpose==='uniforms') {
-            $ok=(new UniformPaymentService($this->db))->reconcileReference($reference,$amount,$providerCode,$providerTransactionId,$this->accountFinancialId($providerId,$accountIdentifier,'uniforms'));
+            try {
+                $ok=(new UniformPaymentService($this->db))->reconcileReference($reference,$amount,$providerCode,$providerTransactionId,$this->accountFinancialId($providerId,$accountIdentifier,'uniforms'));
+            } catch (\Throwable $error) {
+                return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'uniforms',$error->getMessage(),$payload);
+            }
             if (!$ok) return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'uniforms','Uniform reference has no active sale/payment intent',$payload);
         } else {
             $financialAccountId=$this->accountFinancialId($providerId,$accountIdentifier,'fees');
@@ -245,19 +276,34 @@ class PaymentRoutingService
             ? $this->accountFinancialId($providerId, $accountIdentifier, $purpose)
             : null;
 
-        // The provider-side collection point for this purpose, echoed back in
-        // the validation response so the provider knows which account to
-        // credit. This is the route's account_identifier (what the provider
-        // sent), not the internal ledger account id.
+        // Destination account for the provider to credit: prefer the route's
+        // settlement school account, then the route identifier itself, then
+        // any active collection point for this purpose. Never invent one from
+        // environment variables.
         $collectionAccountIdentifier = null;
-        if ($purpose !== null && $accountIdentifier !== '') {
-            $c = $this->db->prepare(
-                'SELECT account_identifier FROM payment_collection_routes
-                 WHERE provider_id=? AND normalized_account_identifier=? AND active=1 AND purpose=?
-                 ORDER BY id LIMIT 1'
-            );
-            $c->execute([$providerId, $accountIdentifier, $purpose]);
-            $collectionAccountIdentifier = $c->fetchColumn() ?: null;
+        if ($purpose !== null) {
+            if ($accountIdentifier !== '') {
+                $c = $this->db->prepare(
+                    'SELECT COALESCE(s.account_identifier, r.account_identifier) AS destination
+                     FROM payment_collection_routes r
+                     LEFT JOIN school_financial_accounts s ON s.id = r.settlement_financial_account_id
+                     WHERE r.provider_id=? AND r.normalized_account_identifier=? AND r.active=1 AND r.purpose=?
+                     ORDER BY r.id LIMIT 1'
+                );
+                $c->execute([$providerId, $accountIdentifier, $purpose]);
+                $collectionAccountIdentifier = $c->fetchColumn() ?: null;
+            }
+            if (!$collectionAccountIdentifier) {
+                $c = $this->db->prepare(
+                    'SELECT COALESCE(s.account_identifier, r.account_identifier) AS destination
+                     FROM payment_collection_routes r
+                     LEFT JOIN school_financial_accounts s ON s.id = r.settlement_financial_account_id
+                     WHERE r.provider_id=? AND r.active=1 AND r.purpose=?
+                     ORDER BY r.priority ASC, r.id ASC LIMIT 1'
+                );
+                $c->execute([$providerId, $purpose]);
+                $collectionAccountIdentifier = $c->fetchColumn() ?: null;
+            }
         }
 
         $studentName = '';
@@ -348,12 +394,52 @@ class PaymentRoutingService
     {
         $purpose=(string)($data['purpose']??''); $studentId=(int)($data['student_id']??0); $feePaymentId=null; $feeCase=null; $this->db->beginTransaction();
         try {
-            $s=$this->db->prepare("SELECT * FROM payment_unmatched_cases WHERE id=? AND status='unmatched' FOR UPDATE"); $s->execute([$id]); $c=$s->fetch(PDO::FETCH_ASSOC); if (!$c) throw new RuntimeException('Unmatched payment case not found');
-            if ($purpose==='fees') { if (!$studentId || !(int)($data['financial_account_id']??0)) throw new RuntimeException('student_id and financial_account_id are required'); $providerTransactionId=(string)($c['provider_transaction_id'] ?: ('UNMATCHED-'.$id)); $feePaymentId=$this->recordFee($studentId,(float)$c['amount'],$c['provider_code']??'generic_bank',$c['reference_value'] ?: '',$providerTransactionId,json_decode($c['raw_payload'],true)?:[],(int)$data['financial_account_id']); $feeCase=$c; }
-            elseif ($purpose==='transport') { $entitlement=(int)($data['entitlement_id']??0); $financialAccountId=(int)($data['financial_account_id']??0); if (!$studentId||!$entitlement||!$financialAccountId) throw new RuntimeException('student_id, entitlement_id and financial_account_id are required'); (new TransportPaymentService($this->db))->reconcileEntitlement($entitlement,$studentId,(float)$c['amount'],$c['provider_code']??'manual',$c['provider_transaction_id'] ?: ('UNMATCHED-'.$id),$financialAccountId); }
-            elseif ($purpose==='uniforms') { $saleId=(int)($data['uniform_sale_id']??0); $financialAccountId=(int)($data['financial_account_id']??0); if (!$saleId||!$financialAccountId) throw new RuntimeException('uniform_sale_id and financial_account_id are required'); (new UniformPaymentService($this->db))->recordManualSale($saleId,(float)$c['amount'],$c['provider_transaction_id'] ?: ('UNMATCHED-'.$id),$userId,$financialAccountId); }
+            $s=$this->db->prepare(
+                "SELECT u.*, p.code AS provider_code
+                 FROM payment_unmatched_cases u
+                 LEFT JOIN payment_providers p ON p.id = u.provider_id
+                 WHERE u.id=? AND u.status='unmatched' FOR UPDATE"
+            );
+            $s->execute([$id]);
+            $c=$s->fetch(PDO::FETCH_ASSOC);
+            if (!$c) throw new RuntimeException('Unmatched payment case not found');
+            $providerCode = ProviderCodes::canonical((string) ($c['provider_code'] ?? 'generic_bank')) ?: 'generic_bank';
+            $financialAccountId=(int)($data['financial_account_id']??0);
+            if ($financialAccountId <= 0) throw new RuntimeException('financial_account_id is required');
+            $accountCheck=$this->db->prepare("SELECT id FROM school_financial_accounts WHERE id=? AND status='active' LIMIT 1");
+            $accountCheck->execute([$financialAccountId]);
+            if (!$accountCheck->fetchColumn()) throw new RuntimeException('Selected school account was not found or is inactive.');
+            if ($purpose==='fees') {
+                if (!$studentId) throw new RuntimeException('student_id and financial_account_id are required');
+                $providerTransactionId=(string)($c['provider_transaction_id'] ?: ('UNMATCHED-'.$id));
+                $feePaymentId=$this->recordFee($studentId,(float)$c['amount'],$providerCode,$c['reference_value'] ?: '',$providerTransactionId,json_decode($c['raw_payload'],true)?:[],$financialAccountId);
+                $feeCase=$c;
+                $feeCase['provider_code']=$providerCode;
+            }
+            elseif ($purpose==='transport') {
+                $entitlement=(int)($data['entitlement_id']??0);
+                if (!$studentId||!$entitlement) throw new RuntimeException('student_id, entitlement_id and financial_account_id are required');
+                (new TransportPaymentService($this->db))->reconcileEntitlement($entitlement,$studentId,(float)$c['amount'],$providerCode,$c['provider_transaction_id'] ?: ('UNMATCHED-'.$id),$financialAccountId);
+            }
+            elseif ($purpose==='uniforms') {
+                $saleId=(int)($data['uniform_sale_id']??0);
+                $orderId=(int)($data['uniform_catalog_order_id']??$data['order_id']??0);
+                if (!$saleId && !$orderId) throw new RuntimeException('uniform_sale_id or uniform_catalog_order_id and financial_account_id are required');
+                if ($orderId) {
+                    $ok=(new UniformPaymentService($this->db))->reconcileReference(
+                        (string)($c['normalized_reference'] ?: $c['reference_value'] ?: ('UC-ORDER-'.$orderId)),
+                        (float)$c['amount'],
+                        $providerCode,
+                        (string)($c['provider_transaction_id'] ?: ('UNMATCHED-'.$id)),
+                        $financialAccountId
+                    );
+                    if (!$ok) throw new RuntimeException('Uniform catalogue order could not be confirmed from this unmatched payment.');
+                } else {
+                    (new UniformPaymentService($this->db))->recordManualSale($saleId,(float)$c['amount'],$c['provider_transaction_id'] ?: ('UNMATCHED-'.$id),$userId,$financialAccountId);
+                }
+            }
             else throw new RuntimeException('purpose must be fees, transport or uniforms');
-            $this->db->prepare("UPDATE payment_unmatched_cases SET status='resolved',purpose_candidate=?,resolved_student_id=?,resolved_by=?,resolved_at=NOW() WHERE id=?")->execute([$purpose,$studentId,$userId,$id]); $this->db->commit();
+            $this->db->prepare("UPDATE payment_unmatched_cases SET status='resolved',purpose_candidate=?,resolved_student_id=?,resolved_by=?,resolved_at=NOW() WHERE id=?")->execute([$purpose,$studentId ?: null,$userId,$id]); $this->db->commit();
             if ($feePaymentId && $feeCase) {
                 (new FeePaymentReceiptNotifier($this->db))->notify(
                     $studentId,
@@ -398,7 +484,9 @@ class PaymentRoutingService
         $reference = $this->normalizer->reference($reference);
         // Admission numbers are reusable parent-facing references, not
         // idempotency keys. Use the provider transaction identity so the same
-        // learner can make multiple legitimate fee payments.
+        // learner can make multiple legitimate fee payments. Canonicalise the
+        // provider code so aliases (mpesa / safaricom_daraja) share one hash.
+        $provider = ProviderCodes::canonical($provider) ?: $provider;
         $receiptNo = strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', $provider), 0, 8)) . '-' . strtoupper(substr(hash('sha256', $provider . '|' . $providerTransactionId), 0, 16));
         $existing = $this->db->prepare('SELECT id FROM payments WHERE receipt_no=? LIMIT 1');
         $existing->execute([$receiptNo]);

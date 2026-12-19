@@ -71,7 +71,7 @@ final class PayheroPaymentService
         $purpose = strtolower(trim((string) ($data['purpose'] ?? '')));
         $channelId = (int) ($data['channel_id'] ?? 0) ?: $this->resolveChannelId($purpose);
         if ($channelId <= 0) {
-            throw new RuntimeException('No PayHero payment channel is configured. Add a PayHero collection point in Payment Integration Settings or set PAYHERO_CHANNEL_ID.');
+            throw new RuntimeException('No PayHero payment channel is configured. Add a PayHero collection point in Payment Integration Settings.');
         }
 
         $callback = trim((string) ($data['callback_url'] ?? ''));
@@ -521,15 +521,6 @@ final class PayheroPaymentService
                 return $digits;
             }
         }
-        if (defined('PAYHERO_CHANNEL_ID') && (int) PAYHERO_CHANNEL_ID > 0) {
-            FileLogger::write('payments', [
-                'type' => 'payhero_channel_fallback',
-                'purpose' => $purpose,
-                'channel_id' => (int) PAYHERO_CHANNEL_ID,
-                'error' => 'No purpose-specific PayHero route matched; the global fallback channel is being used.',
-            ]);
-            return (int) PAYHERO_CHANNEL_ID;
-        }
         try {
             $response = $this->client->paymentChannels(true);
             $channels = (array) ($response['data']['payment_channels'] ?? []);
@@ -558,10 +549,6 @@ final class PayheroPaymentService
             if ($route !== null) {
                 return (string) $route['account_identifier'];
             }
-        }
-
-        if (defined('PAYHERO_CHANNEL_ID') && (int) PAYHERO_CHANNEL_ID > 0) {
-            return (string) (int) PAYHERO_CHANNEL_ID;
         }
 
         $routes = $this->activeRoutes();

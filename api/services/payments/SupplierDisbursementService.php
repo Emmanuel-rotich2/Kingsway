@@ -112,32 +112,16 @@ class SupplierDisbursementService
             'idempotency_reference' => $reference,
             'payment_purpose' => 'suppliers',
         ]);
-        $accepted = in_array($result['status'] ?? '', ['success', 'pending'], true);
-        $this->db->prepare(
-            "UPDATE disbursement_transactions
-             SET request_id = ?, transaction_ref = ?, status = ?, reconciliation_status = ?,
-                 next_status_inquiry_at = IF(? = 'pending', DATE_ADD(NOW(), INTERVAL 2 MINUTE), NULL),
-                 result_description = ?, callback_data = ?
-             WHERE id = ?"
-        )->execute([
-            $result['request_id'] ?? null, $result['transaction_ref'] ?? $reference,
-            $accepted ? 'pending' : 'failed',
-            $accepted ? 'awaiting_callback' : 'manual_review',
-            $accepted ? 'pending' : 'failed',
-            $result['message'] ?? null,
-            json_encode($result), $disbursementId
-        ]);
-        if (!$accepted) {
-            (new KcbTransferReconciliationService($this->db, $this->kcb))
-                ->flagSubmissionException($disbursementId, (string) ($result['message'] ?? 'Submission failed.'));
-        }
-        $this->db->prepare("UPDATE supplier_payment_requests SET disbursement_id = ?, status = ? WHERE id = ?")
-            ->execute([$accepted ? 'payment_pending' : 'failed', $result['transaction_ref'] ?? null, $supplierPaymentId]);
+        $outcome = (new KcbTransferReconciliationService($this->db, $this->kcb))
+            ->recordSubmission($disbursementId, $result, $reference, $userId);
+        $inFlight = $outcome !== 'failed';
+        $this->db->prepare("UPDATE supplier_payment_requests SET status = ? WHERE id = ?")
+            ->execute([$inFlight ? 'payment_pending' : 'failed', $supplierPaymentId]);
         $this->db->prepare("UPDATE expenses SET status = ?, payment_method = 'bank_transfer', reference_number = ?, paid_by = ? WHERE id = ?")
-            ->execute([$accepted ? 'payment_pending' : 'approved', $result['transaction_ref'] ?? $reference, $userId, $expenseId]);
+            ->execute([$inFlight ? 'payment_pending' : 'approved', $result['transaction_ref'] ?? $reference, $userId, $expenseId]);
 
         return [
-            'status' => $accepted ? 'pending' : 'failed',
+            'status' => $inFlight ? 'pending' : 'failed',
             'disbursement_id' => $disbursementId,
             'transaction_ref' => $result['transaction_ref'] ?? $reference,
             'message' => $result['message'] ?? null,
@@ -207,18 +191,14 @@ class SupplierDisbursementService
             'payment_purpose' => 'suppliers',
             'source_financial_account_id' => (int) ($data['source_financial_account_id'] ?? 0),
             'idempotency_reference' => $reference,
+            'expense_id' => $expenseId,
+            'actor_user_id' => $userId,
         ]);
 
-        $conversation = $result['transaction_ref'] ?? null;
-        $originator = $result['originator_conversation_id'] ?? null;
-        $find = $this->db->prepare("SELECT id FROM disbursement_transactions WHERE conversation_id = ? OR originator_conversation_id = ? ORDER BY id DESC LIMIT 1");
-        $find->execute([$conversation, $originator]);
-        $disbursementId = (int) ($find->fetchColumn() ?: 0);
-        if ($disbursementId) {
-            $this->db->prepare("UPDATE supplier_payment_requests SET disbursement_id = ?, status = ? WHERE id = ?")
-                ->execute([$disbursementId, ($result['status'] ?? '') === 'success' ? 'payment_pending' : 'failed', $supplierPaymentId]);
-        }
+        $disbursementId = (int) ($result['disbursement_id'] ?? 0);
         $accepted = in_array($result['status'] ?? '', ['success', 'pending', 'processing'], true);
+        $this->db->prepare("UPDATE supplier_payment_requests SET disbursement_id = ?, status = ? WHERE id = ?")
+            ->execute([$disbursementId ?: null, $accepted ? 'payment_pending' : 'failed', $supplierPaymentId]);
         $this->db->prepare("UPDATE expenses SET status = ?, payment_method = 'mpesa', reference_number = ?, paid_by = ? WHERE id = ?")
             ->execute([$accepted ? 'payment_pending' : 'approved', $result['transaction_ref'] ?? $reference, $userId, $expenseId]);
 

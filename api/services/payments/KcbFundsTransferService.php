@@ -114,6 +114,10 @@ class KcbFundsTransferService
      */
     public function transferFunds(array $data): array
     {
+        // 'not_sent' and 'rejected' mean KCB holds no transfer, so the payment
+        // may be reopened; 'uncertain' means the request may have reached KCB
+        // and only the notification or a status inquiry can settle it.
+        $submission = 'not_sent';
         try {
             $accountNumber = preg_replace('/\s+/', '', (string) ($data['account_number'] ?? ''));
             $bankName = trim((string) ($data['bank_name'] ?? ''));
@@ -161,17 +165,20 @@ class KcbFundsTransferService
             $path = defined('KCB_FUNDS_TRANSFER_PATH')
                 ? (string) KCB_FUNDS_TRANSFER_PATH
                 : '/fundstransfer/1.0.0/api/v1/transfer';
-            $response = $this->request($path, 'POST', $this->headerMap($this->jsonHeaders($this->getAccessToken())), (string) json_encode($payload));
+            $headers = $this->headerMap($this->jsonHeaders($this->getAccessToken()));
+            $submission = 'uncertain';
+            $response = $this->request($path, 'POST', $headers, (string) json_encode($payload));
 
             $this->logTransaction($accountNumber, $amount, $response);
 
             // FT v1.4 returns statusCode/merchantID/retrievalRefNumber at the
             // top level. Accept the older nested-header envelope as well.
             $header = is_array($response['header'] ?? null) ? $response['header'] : $response;
-            $statusCode = (string) ($header['statusCode'] ?? '1');
+            $statusCode = (string) ($header['statusCode'] ?? '');
             if ($statusCode === '0') {
                 return [
                     'status' => 'pending',
+                    'submission' => 'accepted',
                     'message' => 'KCB transfer accepted for processing.',
                     'transaction_ref' => $header['retrievalRefNumber'] ?? $reference,
                     // KCB FT callbacks correlate with merchantId. Keep the
@@ -181,11 +188,20 @@ class KcbFundsTransferService
                 ];
             }
 
+            if ($statusCode !== '') {
+                $submission = 'rejected';
+            }
             throw new Exception((string) ($header['statusDescription'] ?? $header['statusMessage'] ?? 'KCB transfer was rejected.'));
         } catch (Exception $e) {
             \App\API\Services\Logger::legacyError('[KcbFundsTransferService] ' . $e->getMessage());
             $this->logError($e->getMessage());
-            return ['status' => 'error', 'message' => 'KCB transfer could not be initiated.'];
+            return [
+                'status' => 'error',
+                'submission' => $submission,
+                'message' => $submission === 'uncertain'
+                    ? 'KCB did not confirm the transfer request; its status will be checked with KCB.'
+                    : 'KCB transfer could not be initiated: ' . $e->getMessage(),
+            ];
         }
     }
 

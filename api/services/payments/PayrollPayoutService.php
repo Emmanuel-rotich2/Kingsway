@@ -412,6 +412,9 @@ final class PayrollPayoutService
         if (!in_array((string) $run['status'], ['approved', 'processing'], true)) {
             throw new RuntimeException('The payroll run must be approved before payment can be released.');
         }
+        if ($actorUserId <= 0) {
+            throw new RuntimeException('An authorized finance user is required to release payroll.');
+        }
 
         $selectedPayslipIds = array_values(array_unique(array_filter(array_map('intval', $selectedPayslipIds))));
         [$payslipScopeSql, $payslipScopeParams] = DataScopeService::predicateFor('payslips', 'ps');
@@ -429,6 +432,22 @@ final class PayrollPayoutService
         $stmt->execute($params);
         $payslips = $stmt->fetchAll(PDO::FETCH_ASSOC);
         if (!$payslips) throw new RuntimeException('No payroll records are ready for release.');
+
+        // The person who approved the run may not also release the money.
+        $approverCheckSql = "SELECT DISTINCT signed_by FROM payslips
+            WHERE payroll_month = ? AND payroll_year = ? AND data_scope = 'live'
+              AND payslip_status = 'approved' AND signed_by IS NOT NULL";
+        $approverParams = [(int) $run['month'], (int) $run['year']];
+        if ($selectedPayslipIds) {
+            $approverCheckSql .= ' AND id IN (' . implode(',', array_fill(0, count($selectedPayslipIds), '?')) . ')';
+            $approverParams = array_merge($approverParams, $selectedPayslipIds);
+        }
+        $approverStmt = $this->db->prepare($approverCheckSql);
+        $approverStmt->execute($approverParams);
+        $approvers = array_map('intval', $approverStmt->fetchAll(PDO::FETCH_COLUMN));
+        if (in_array($actorUserId, $approvers, true)) {
+            throw new RuntimeException('The person who approved this payroll cannot also release the payment. Ask another authorized officer to release it.');
+        }
 
         // Preflight the complete selected batch before sending any money. This
         // prevents a missing plan, account permission, recipient detail, or
@@ -1137,53 +1156,26 @@ final class PayrollPayoutService
             'idempotency_reference' => $idempotency,
         ]);
 
-        $accepted = in_array((string) ($response['status'] ?? ''), ['success', 'pending'], true);
-        if ($accepted) {
-            $this->db->prepare(
-                "UPDATE disbursement_transactions
-                 SET request_id = ?, transaction_ref = ?, status = 'pending',
-                     reconciliation_status = 'awaiting_callback', provider_status = ?,
-                     result_description = ?, callback_data = ?,
-                     next_status_inquiry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE)
-                 WHERE id = ?"
-            )->execute([
-                $response['request_id'] ?? null,
-                $response['transaction_ref'] ?? $providerReference,
-                'SUBMITTED',
-                $response['message'] ?? null,
-                json_encode($response),
-                $disbursementId,
-            ]);
-            $this->markSubmission($legId, 'pending', $response['transaction_ref'] ?? $providerReference);
+        $outcome = (new KcbTransferReconciliationService($this->db))
+            ->recordSubmission($disbursementId, $response, $providerReference, $actorUserId > 0 ? $actorUserId : null);
+        $this->recordApprovalEvent($disbursementId, 'released', $actorUserId, 'Payroll bank leg released');
+        if ($outcome === 'failed') {
+            $this->applyDisbursementOutcome($disbursementId);
             return [
                 'leg_id' => $legId,
-                'status' => 'pending',
+                'status' => 'failed',
                 'transaction_id' => $disbursementId,
-                'message' => 'Bank transfer submitted.',
+                'message' => (string) ($response['message'] ?? 'KCB transfer could not be initiated.'),
             ];
         }
-
-        // A transport/submission error may be ambiguous. Keep the attempt
-        // pending for reconciliation and never unlock an automatic retry.
-        $this->db->prepare(
-            "UPDATE disbursement_transactions
-             SET request_id = ?, transaction_ref = ?, status = 'pending',
-                 reconciliation_status = 'manual_review', provider_status = 'SUBMISSION_UNCERTAIN',
-                 result_description = ?, callback_data = ?, next_status_inquiry_at = NULL
-             WHERE id = ?"
-        )->execute([
-            $response['request_id'] ?? null,
-            $response['transaction_ref'] ?? $providerReference,
-            $response['message'] ?? 'KCB submission outcome requires reconciliation.',
-            json_encode($response),
-            $disbursementId,
-        ]);
-        $this->markSubmission($legId, 'pending', $response['transaction_ref'] ?? $providerReference, $response['message'] ?? null);
+        // An uncertain submission stays pending: the status inquiry settles it
+        // and no retry is unlocked until KCB confirms a failure.
+        $this->markSubmission($legId, 'pending', $response['transaction_ref'] ?? $providerReference, $outcome === 'uncertain' ? ($response['message'] ?? null) : null);
         return [
             'leg_id' => $legId,
             'status' => 'pending',
             'transaction_id' => $disbursementId,
-            'message' => 'KCB submission requires reconciliation.',
+            'message' => $outcome === 'accepted' ? 'Bank transfer submitted.' : 'KCB submission requires reconciliation.',
         ];
     }
 
@@ -1757,5 +1749,18 @@ final class PayrollPayoutService
             'created_at' => $transaction['created_at'] ?? null,
             'completed_at' => $transaction['completed_at'] ?? null,
         ];
+    }
+
+    private function recordApprovalEvent(int $disbursementId, string $action, int $actorUserId, string $reason = ''): void
+    {
+        if ($disbursementId <= 0 || $actorUserId <= 0) return;
+        if (!in_array($action, ['submitted', 'approved', 'rejected', 'cancelled', 'released'], true)) return;
+        try {
+            $this->db->prepare(
+                'INSERT INTO disbursement_approval_events (disbursement_id, action, actor_user_id, reason) VALUES (?,?,?,?)'
+            )->execute([$disbursementId, $action, $actorUserId, $reason !== '' ? substr($reason, 0, 500) : null]);
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[PayrollPayoutService] approval event: ' . $e->getMessage());
+        }
     }
 }
