@@ -417,7 +417,8 @@ class FinanceController extends BaseController
                 (int) $id,
                 (string) ($data['outcome'] ?? ''),
                 (string) ($data['evidence'] ?? ''),
-                (int) $this->getUserId()
+                (int) $this->getUserId(),
+                (string) ($data['receipt'] ?? '')
             ), 'Manual reconciliation recorded with evidence.');
         } catch (\Throwable $e) {
             \App\API\Services\Logger::legacyError('[FinanceController] KCB manual reconciliation: ' . $e->getMessage());
@@ -916,15 +917,20 @@ class FinanceController extends BaseController
         catch (\Throwable $e) { \App\API\Services\Logger::legacyError('[FinanceController] fund transfer post: '.$e->getMessage()); return $this->badRequest($e->getMessage()); }
     }
 
-    /** PUT /api/finance/parent-refund-requests/{id} — approve or reject. */
+    /** PUT /api/finance/parent-refund-requests/{id} — approve, reject or cancel. */
     public function putParentRefundRequests($id = null, $data = [], $segments = [])
     {
-        if (!$this->userHasAny(['finance.approve', 'finance_approve'], [3])) return $this->forbidden('Only an authorized approver may approve refunds');
-        $status = ($data['status'] ?? $data['action'] ?? '') === 'approve' ? 'approved' : (($data['status'] ?? '') === 'rejected' ? 'rejected' : null);
-        if (!$id || !$status) return $this->badRequest('Refund ID and approve/reject action are required');
+        $action = strtolower((string) ($data['status'] ?? $data['action'] ?? ''));
+        $status = ['approve' => 'approved', 'approved' => 'approved', 'reject' => 'rejected', 'rejected' => 'rejected', 'cancel' => 'cancelled', 'cancelled' => 'cancelled'][$action] ?? null;
+        if (!$id || !$status) return $this->badRequest('Refund ID and an approve, reject or cancel action are required');
+        if ($status === 'cancelled') {
+            if (!$this->userHasAny(['finance.manage', 'finance_manage'], [3, 4, 10])) return $this->forbidden('Insufficient permissions');
+        } elseif (!$this->userHasAny(['finance.approve', 'finance_approve'], [3])) {
+            return $this->forbidden('Only an authorized approver may approve refunds');
+        }
         return $this->parentRefundService()->setRefundStatus((int) $id, $status, (int) $this->getUserId())
             ? $this->success(['id' => (int) $id, 'status' => $status])
-            : $this->badRequest('Refund is not awaiting approval.');
+            : $this->badRequest($status === 'cancelled' ? 'Only a refund that is awaiting approval, approved or failed with no live payout can be cancelled.' : 'Refund is not awaiting approval.');
     }
 
 
@@ -1531,6 +1537,7 @@ class FinanceController extends BaseController
     public function postPayrollsDisburse($id = null, $data = [], $segments = [])
     {
         if ($denied = $this->requirePayrollPermission('staff.payroll.process', ['system administrator','director','school administrator'])) return $denied;
+        $data['user_id'] = (int) $this->getUserId();
         $result = $this->api->disbursePayroll($data);
         return $this->handleResponse($result);
     }

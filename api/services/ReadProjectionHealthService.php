@@ -21,6 +21,8 @@ use PDO;
  */
 final class ReadProjectionHealthService
 {
+    private const RECHECK_DELAY_MICROSECONDS = 250000;
+
     /**
      * @return array{checked:int, fresh:int, stale:list<string>, missing_target:list<string>, never_synced:list<string>}
      */
@@ -36,6 +38,15 @@ final class ReadProjectionHealthService
         );
         $targets->execute([$readsSchema, 'BASE TABLE']);
         $existing = array_fill_keys($targets->fetchAll(PDO::FETCH_COLUMN), true);
+
+        // Python publishes with RENAME TABLE target TO old, stage TO target, so
+        // a target being swapped at this instant is briefly absent. Look again
+        // once before calling it missing.
+        if (array_diff(ReadReplicaService::MATERIALIZED_TARGETS, array_keys($existing)) !== []) {
+            usleep(self::RECHECK_DELAY_MICROSECONDS);
+            $targets->execute([$readsSchema, 'BASE TABLE']);
+            $existing += array_fill_keys($targets->fetchAll(PDO::FETCH_COLUMN), true);
+        }
 
         $metaStmt = $pdo->prepare(
             "SELECT projection, status, refreshed_at, max_age_seconds,

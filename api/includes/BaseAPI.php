@@ -58,9 +58,6 @@ class BaseAPI extends FileLifecycleBase
     {
         // Initialize database connection
         $this->db = Database::getInstance()->getConnection();
-        // All API SQL time functions follow Kenya civil time, matching PHP and
-        // Node calendar generation. Nairobi has no daylight-saving changes.
-        $this->db->exec("SET time_zone = '+03:00'");
         $this->module = $module;
         $this->user_id = $this->getCurrentUserId();
         $this->request_id = uniqid('req_');

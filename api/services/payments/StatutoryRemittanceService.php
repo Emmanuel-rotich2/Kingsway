@@ -20,12 +20,45 @@ class StatutoryRemittanceService
         $this->financialAccounts = new FinancialAccountService($this->db);
     }
 
+    /**
+     * Director approval before the accountant may send the remittance.
+     */
+    public function approve(int $remittanceId, int $directorUserId): array
+    {
+        if ($directorUserId <= 0) throw new RuntimeException('Director user id is required.');
+        $stmt = $this->db->prepare("SELECT id, status, approved_by FROM statutory_remittances WHERE id = ? LIMIT 1");
+        $stmt->execute([$remittanceId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) throw new RuntimeException('Statutory remittance not found.');
+        if (!in_array((string) $row['status'], ['pending', 'filed', 'partial', 'overdue'], true)) {
+            throw new RuntimeException('Only an open remittance can be approved for payment.');
+        }
+        if (!empty($row['approved_by'])) {
+            return ['id' => $remittanceId, 'status' => 'already_approved', 'approved_by' => (int) $row['approved_by']];
+        }
+        $this->db->prepare("UPDATE statutory_remittances SET approved_by = ?, approved_at = NOW() WHERE id = ?")
+            ->execute([$directorUserId, $remittanceId]);
+        \App\API\Includes\FileLogger::write('payments', [
+            'type' => 'statutory_approval',
+            'remittance_id' => $remittanceId,
+            'approved_by' => $directorUserId,
+            'status' => 'approved',
+        ]);
+        return ['id' => $remittanceId, 'status' => 'approved', 'approved_by' => $directorUserId];
+    }
+
     public function initiate(int $remittanceId, int $userId, array $data): array
     {
         $stmt = $this->db->prepare("SELECT * FROM statutory_remittances WHERE id = ? LIMIT 1");
         $stmt->execute([$remittanceId]);
         $remittance = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$remittance) throw new RuntimeException('Statutory remittance not found.');
+        if (empty($remittance['approved_by']) || empty($remittance['approved_at'])) {
+            throw new RuntimeException('The Director must approve this remittance before payment can be sent.');
+        }
+        if ((int) $remittance['approved_by'] === $userId) {
+            throw new RuntimeException('The Director who approved this remittance cannot also send the payment. Ask an accountant to send it.');
+        }
 
         $accountStmt = $this->db->prepare("SELECT * FROM statutory_agency_accounts WHERE id = ? AND agency = ? AND active = 1 LIMIT 1");
         $accountStmt->execute([(int) ($data['agency_account_id'] ?? 0), $remittance['agency']]);
@@ -45,8 +78,17 @@ class StatutoryRemittanceService
         $attempt->execute([$remittanceId, $account['id'], (int) $source['id'], $provider, $idempotency, $amount, $userId]);
         $attemptId = (int) $this->db->lastInsertId();
 
-        $disbursement = $this->db->prepare("INSERT INTO disbursement_transactions (disbursement_type, payment_purpose, statutory_remittance_attempt_id, source_financial_account_id, idempotency_reference, recipient_name, amount, account_number, bank_code, bank_name, channel, status) VALUES ('other', 'statutory', ?, ?, ?, ?, ?, ?, ?, ?, 'kcb_bank', 'pending')");
-        $disbursement->execute([$attemptId, (int) $source['id'], $idempotency, $account['account_name'], $amount, $account['account_number'], $account['bank_code'], $account['bank_name']]);
+        $disbursement = $this->db->prepare(
+            "INSERT INTO disbursement_transactions
+                (disbursement_type, payment_purpose, statutory_remittance_attempt_id, source_financial_account_id,
+                 idempotency_reference, recipient_name, amount, account_number, bank_code, bank_name,
+                 channel, status, submitted_by, approved_by)
+             VALUES ('other', 'statutory', ?, ?, ?, ?, ?, ?, ?, ?, 'kcb_bank', 'pending', ?, ?)"
+        );
+        $disbursement->execute([
+            $attemptId, (int) $source['id'], $idempotency, $account['account_name'], $amount,
+            $account['account_number'], $account['bank_code'], $account['bank_name'], $userId, $userId,
+        ]);
         $disbursementId = (int) $this->db->lastInsertId();
 
         $result = $this->kcb->transferFunds([
@@ -61,13 +103,23 @@ class StatutoryRemittanceService
             'source_financial_account_id' => (int) $source['id'],
             'idempotency_reference' => $idempotency,
         ]);
-        $accepted = in_array($result['status'] ?? '', ['success', 'pending'], true);
+        $outcome = (new KcbTransferReconciliationService($this->db, $this->kcb))
+            ->recordSubmission($disbursementId, $result, $reference, $userId);
         $this->db->prepare("UPDATE statutory_remittance_attempts SET status = ?, provider_reference = ?, request_payload = ?, response_payload = ? WHERE id = ?")
-            ->execute([$accepted ? 'pending' : 'failed', $result['transaction_ref'] ?? $reference, json_encode($data), json_encode($result), $attemptId]);
-        $this->db->prepare("UPDATE disbursement_transactions SET request_id = ?, transaction_ref = ?, status = ?, reconciliation_status = ?, next_status_inquiry_at = IF(? = 'pending', DATE_ADD(NOW(), INTERVAL 2 MINUTE), NULL), callback_data = ? WHERE id = ?")
-            ->execute([$result['request_id'] ?? null, $result['transaction_ref'] ?? $reference, $accepted ? 'pending' : 'failed', $accepted ? 'awaiting_callback' : 'manual_review', $accepted ? 'pending' : 'failed', json_encode($result), $disbursementId]);
-        if (!$accepted) (new KcbTransferReconciliationService($this->db, $this->kcb))->flagSubmissionException($disbursementId, (string) ($result['message'] ?? 'Submission failed.'));
+            ->execute([
+                $outcome === 'failed' ? 'failed' : 'pending',
+                $result['transaction_ref'] ?? $reference,
+                json_encode($data),
+                json_encode($result),
+                $attemptId,
+            ]);
 
-        return ['status' => $accepted ? 'pending' : 'failed', 'attempt_id' => $attemptId, 'transaction_ref' => $result['transaction_ref'] ?? $reference];
+        return [
+            'status' => $outcome === 'failed' ? 'failed' : 'pending',
+            'attempt_id' => $attemptId,
+            'disbursement_id' => $disbursementId,
+            'transaction_ref' => $result['transaction_ref'] ?? $reference,
+            'submission' => $outcome,
+        ];
     }
 }

@@ -23,6 +23,7 @@ const kcbDisbursementReconciliationController = {
       if (button.dataset.action === 'inquire') this.checkStatus(id);
       if (button.dataset.action === 'retry') this.retry(id);
       if (button.dataset.action === 'confirm-failed') this.confirmFailed(id);
+      if (button.dataset.action === 'confirm-paid') this.confirmPaid(id, button.dataset.channel);
     });
   },
 
@@ -49,23 +50,26 @@ const kcbDisbursementReconciliationController = {
     const pending = rows.filter((row) => row.status === 'pending').length;
     document.getElementById('kcbQueueSummary').textContent = `${rows.length} transfer(s) · ${pending} pending · ${exceptions} exception(s)`;
     if (!rows.length) {
-      body.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-5">No KCB disbursements match these filters.</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-5">No payouts match these filters.</td></tr>';
       return;
     }
     body.innerHTML = rows.map((row) => {
       const id = Number(row.disbursement_id);
       const busy = this.state.busy.has(id);
-      const canCheck = !['completed'].includes(row.status) && row.reconciliation_status !== 'confirmed_failure';
-      const canRetry = Number(row.retry_allowed) === 1;
-      const exception = row.exception_status === 'open' || ['exception', 'manual_review'].includes(row.reconciliation_status);
+      const isMpesa = row.channel === 'mpesa_b2c';
+      const open = !['completed', 'failed', 'cancelled'].includes(row.status);
+      const canCheck = !isMpesa && open && row.reconciliation_status !== 'confirmed_failure';
+      const canRetry = !isMpesa && Number(row.retry_allowed) === 1;
+      const exception = open && (row.exception_status === 'open' || ['exception', 'manual_review'].includes(row.reconciliation_status) || row.status === 'timeout');
       const actions = [
         canCheck ? `<button class="btn btn-sm btn-outline-primary" data-action="inquire" data-id="${id}" ${busy ? 'disabled' : ''}>Check KCB status</button>` : '',
         canRetry ? `<button class="btn btn-sm btn-outline-danger" data-action="retry" data-id="${id}" ${busy ? 'disabled' : ''}>Safe retry</button>` : '',
+        exception ? `<button class="btn btn-sm btn-outline-success" data-action="confirm-paid" data-channel="${isMpesa ? 'mpesa' : 'kcb'}" data-id="${id}" ${busy ? 'disabled' : ''}>Confirm paid from statement</button>` : '',
         exception ? `<button class="btn btn-sm btn-outline-secondary" data-action="confirm-failed" data-id="${id}" ${busy ? 'disabled' : ''}>Confirm failed from statement</button>` : '',
       ].filter(Boolean).join(' ');
       return `<tr>
         <td><strong>#${id}</strong><div class="small text-muted">${this.escape(row.payment_purpose || row.disbursement_type || 'Payment')}${row.retry_of_disbursement_id ? ` · retry of #${Number(row.retry_of_disbursement_id)}` : ''}</div></td>
-        <td>${this.escape(row.recipient_name || '—')}<div class="small text-muted">${this.maskAccount(row.account_number)}</div></td>
+        <td>${this.escape(row.recipient_name || '—')}<div class="small text-muted">${row.channel === 'mpesa_b2c' ? `M-Pesa ${this.maskAccount(row.phone_number).replace('Account ', '')}` : `KCB ${this.maskAccount(row.account_number)}`}</div></td>
         <td class="text-end fw-semibold">${this.money(row.amount, row.currency)}</td>
         <td><code>${this.escape(row.transaction_ref || row.request_id || 'Not assigned')}</code></td>
         <td>${this.badge(row.status)}</td>
@@ -101,6 +105,19 @@ const kcbDisbursementReconciliationController = {
     await this.run(id, async () => {
       await window.API.finance.retryKcbDisbursement(id);
       this.notify('The linked KCB retry was submitted and is awaiting confirmation.', 'success');
+    });
+  },
+
+  async confirmPaid(id, channel) {
+    const receipt = channel === 'mpesa'
+      ? window.promptAction?.('Enter the M-Pesa receipt number from the statement:')
+      : '';
+    if (channel === 'mpesa' && !receipt) return;
+    const evidence = window.promptAction?.('Enter the statement reference and evidence confirming the payment was completed:');
+    if (!evidence) return;
+    await this.run(id, async () => {
+      await window.API.finance.resolveKcbDisbursement(id, { outcome: 'confirmed_success', evidence, receipt });
+      this.notify('The payment was reconciled as paid and recorded in the audit trail.', 'success');
     });
   },
 

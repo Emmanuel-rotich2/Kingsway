@@ -2,7 +2,11 @@
 
 namespace App\API\Services\payments;
 
-/** Verifies KCB Buni's SHA256withRSA callback signature. */
+/**
+ * Optional check of the Signature header KCB Buni sends. KCB's specifications
+ * show the header but publish no key or scheme, so it runs only when
+ * KCB_VERIFY_CALLBACK_SIGNATURE is enabled with a key at KCB_PUBLIC_KEY_PATH.
+ */
 class KcbWebhookVerifier
 {
     public function verify(array $headers, string $rawBody): bool
@@ -24,11 +28,7 @@ class KcbWebhookVerifier
 
     public function shouldEnforce(): bool
     {
-        if (defined('KCB_VERIFY_CALLBACK_SIGNATURE')) {
-            return (bool) KCB_VERIFY_CALLBACK_SIGNATURE;
-        }
-
-        return defined('KCB_ENVIRONMENT') && KCB_ENVIRONMENT === 'production';
+        return defined('KCB_VERIFY_CALLBACK_SIGNATURE') && (bool) KCB_VERIFY_CALLBACK_SIGNATURE;
     }
 
     /** Empty string means verification can proceed. */

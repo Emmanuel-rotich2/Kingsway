@@ -48,7 +48,16 @@ class Database
             \App\API\Services\Logger::legacyError("Connection failed: " . $e->getMessage());
             throw new Exception("Database connection failed");
         }
+
+        // DATETIME columns such as reads_meta.refreshed_at are written with
+        // NOW() by Python and compared with NOW() here, so every runtime must
+        // share one session zone. Production MySQL runs on the host's UTC+2,
+        // which made every read projection look an hour old.
+        $this->connection->exec("SET time_zone = '" . self::SESSION_TIME_ZONE . "'");
     }
+
+    /** Kenya civil time; Nairobi has no daylight-saving changes. */
+    public const SESSION_TIME_ZONE = '+03:00';
 
     private function __clone()
     {

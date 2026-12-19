@@ -136,15 +136,125 @@ class KcbTransferReconciliationService
                 $summary['results'][] = ['disbursement_id' => $id, 'status' => 'error', 'message' => $e->getMessage()];
             }
         }
+        $summary['mpesa_overdue'] = $this->flagOverdueMpesaPayouts();
+        $summary['journals_posted'] = $this->sweepMissingDisbursementJournals();
         return $summary;
     }
 
-    /** Put an ambiguous/failed provider submission into the staff exception queue. */
-    public function flagSubmissionException(int $disbursementId, string $message): void
+    /**
+     * Confirmed payouts whose journal was deferred (closed period, transient
+     * failure) are retried here so the ledger catches up without a second
+     * money movement.
+     */
+    private function sweepMissingDisbursementJournals(): int
     {
-        $reason = 'KCB did not cleanly accept the transfer submission. Verify its reference and the bank statement before retrying. ' . $message;
-        $this->raiseException($disbursementId, 'submission_not_accepted', $reason);
-        $this->audit($disbursementId, null, 'submission_exception', null, 'manual_review', ['message' => $message]);
+        $stmt = $this->db->query(
+            "SELECT d.id, d.source_financial_account_id, d.payment_purpose, d.disbursement_type, d.amount
+             FROM disbursement_transactions d
+             WHERE d.status = 'completed'
+               AND d.source_financial_account_id IS NOT NULL
+               AND d.completed_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+               AND NOT EXISTS (
+                    SELECT 1 FROM accounting_source_links l
+                    WHERE l.source_type = 'disbursement' AND l.source_id = d.id
+               )
+             ORDER BY d.id ASC
+             LIMIT 50"
+        );
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $posted = 0;
+        foreach ($rows as $row) {
+            try {
+                (new \App\API\Services\FinancialPostingCoordinator($this->db))->postDisbursement(
+                    'disbursement',
+                    (int) $row['id'],
+                    (int) $row['source_financial_account_id'],
+                    (string) ($row['payment_purpose'] ?: $row['disbursement_type']),
+                    (string) $row['amount']
+                );
+                $posted++;
+            } catch (\Throwable $e) {
+                \App\API\Services\Logger::legacyError('[KcbTransferReconciliationService] journal sweep #' . (int) $row['id'] . ': ' . $e->getMessage());
+            }
+        }
+        return $posted;
+    }
+
+    /**
+     * Daraja cannot be asked for the outcome of a B2C payout without its
+     * M-Pesa receipt, which only the result carries. A payout whose result
+     * never arrives is therefore raised for settlement from the statement.
+     */
+    private function flagOverdueMpesaPayouts(): int
+    {
+        $stmt = $this->db->query("SELECT id FROM disbursement_transactions
+            WHERE channel = 'mpesa_b2c' AND status IN ('pending','timeout')
+              AND reconciliation_status IN ('awaiting_callback','manual_review')
+              AND created_at < NOW() - INTERVAL 30 MINUTE
+              AND NOT EXISTS (SELECT 1 FROM kcb_disbursement_exceptions e
+                              WHERE e.disbursement_id = disbursement_transactions.id AND e.status = 'open')
+            LIMIT 100");
+        $ids = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+        foreach ($ids as $id) {
+            $this->raiseException($id, 'mpesa_result_overdue', 'No M-Pesa result received. Confirm paid or failed from the M-Pesa statement.');
+            $this->audit($id, null, 'result_overdue', null, 'exception');
+        }
+        return count($ids);
+    }
+
+    /**
+     * Stores a transferFunds() result on its disbursement row and returns
+     * 'accepted', 'failed' or 'uncertain'.
+     *
+     * 'failed' is only returned when KCB holds no transfer (never sent, or
+     * explicitly refused), so the payment may be reopened and retried.
+     * 'uncertain' keeps the row pending under manual review with a status
+     * inquiry scheduled; the business record must stay in flight until KCB's
+     * notification or the inquiry settles it.
+     */
+    public function recordSubmission(int $disbursementId, array $result, string $reference, ?int $actorUserId = null): string
+    {
+        $submission = (string) ($result['submission'] ?? '');
+        if ($submission === '') {
+            $submission = in_array($result['status'] ?? '', ['success', 'pending'], true) ? 'accepted' : 'uncertain';
+        }
+        $transactionRef = (string) ($result['transaction_ref'] ?? $reference);
+        $message = $result['message'] ?? null;
+
+        if ($submission === 'accepted') {
+            $this->db->prepare(
+                "UPDATE disbursement_transactions
+                 SET request_id = ?, transaction_ref = ?, status = 'pending', reconciliation_status = 'awaiting_callback',
+                     provider_status = 'SUBMITTED', result_description = ?, callback_data = ?,
+                     next_status_inquiry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE)
+                 WHERE id = ?"
+            )->execute([$result['request_id'] ?? null, $transactionRef, $message, json_encode($result), $disbursementId]);
+            $this->audit($disbursementId, $actorUserId, 'submitted', null, 'awaiting_callback', ['transaction_ref' => $transactionRef]);
+            return 'accepted';
+        }
+
+        if (in_array($submission, ['not_sent', 'rejected'], true)) {
+            $this->db->prepare(
+                "UPDATE disbursement_transactions
+                 SET transaction_ref = ?, status = 'failed', reconciliation_status = 'confirmed_failure',
+                     provider_status = ?, result_description = ?, callback_data = ?,
+                     next_status_inquiry_at = NULL, failed_at = NOW()
+                 WHERE id = ?"
+            )->execute([$transactionRef, $submission === 'rejected' ? 'REJECTED' : 'NOT_SENT', $message, json_encode($result), $disbursementId]);
+            $this->audit($disbursementId, $actorUserId, 'submission_' . $submission, null, 'confirmed_failure', ['message' => $message]);
+            return 'failed';
+        }
+
+        $this->db->prepare(
+            "UPDATE disbursement_transactions
+             SET request_id = ?, transaction_ref = ?, status = 'pending', reconciliation_status = 'manual_review',
+                 provider_status = 'SUBMISSION_UNCERTAIN', result_description = ?, callback_data = ?,
+                 next_status_inquiry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE)
+             WHERE id = ?"
+        )->execute([$result['request_id'] ?? null, $transactionRef, $message, json_encode($result), $disbursementId]);
+        $this->openException($disbursementId, 'submission_uncertain', 'KCB did not confirm the transfer request. Its status is being checked with KCB; do not pay this again until it is settled.');
+        $this->audit($disbursementId, $actorUserId, 'submission_uncertain', null, 'manual_review', ['message' => $message]);
+        return 'uncertain';
     }
 
     public function retry(int $disbursementId, int $actorUserId): array
@@ -221,38 +331,21 @@ class KcbTransferReconciliationService
             'debit_account_number' => $row['source_account_identifier'],
             'idempotency_reference' => $idempotency,
         ]);
-        $accepted = in_array($result['status'] ?? '', ['success', 'pending'], true);
-        $this->db->prepare(
-            "UPDATE disbursement_transactions
-             SET request_id=?, transaction_ref=?, status='pending',
-                 reconciliation_status=?, provider_status=?, result_description=?,
-                 callback_data=?, failed_at=NULL
-             WHERE id=?"
-        )->execute([
-            $result['request_id'] ?? null,
-            $result['transaction_ref'] ?? $providerReference,
-            $accepted ? 'awaiting_callback' : 'manual_review',
-            $accepted ? 'SUBMITTED' : 'SUBMISSION_UNCERTAIN',
-            $result['message'] ?? null,
-            json_encode($result),
-            $newId,
-        ]);
-        $this->syncBusinessRecordForRetry($row, $newId, $accepted, $result['transaction_ref'] ?? $providerReference);
-        if (!$accepted) {
-            $this->raiseException($newId, 'retry_submission_uncertain', 'The retry was not accepted cleanly. Verify the bank statement before another attempt.');
-        }
+        $outcome = $this->recordSubmission($newId, $result, $providerReference, $actorUserId);
+        $this->syncBusinessRecordForRetry($row, $newId, $outcome !== 'failed', $result['transaction_ref'] ?? $providerReference);
         $this->resolveException($disbursementId, $actorUserId, 'A safely linked retry was created as disbursement #' . $newId . '.');
-        $this->audit($newId, $actorUserId, 'retry_submitted', null, $accepted ? 'awaiting_callback' : 'manual_review', ['parent_disbursement_id' => $disbursementId, 'provider_response' => $result]);
+        $this->audit($newId, $actorUserId, 'retry_submitted', null, $outcome, ['parent_disbursement_id' => $disbursementId, 'provider_response' => $result]);
         return [
-            'status' => 'pending',
-            'reconciliation_status' => $accepted ? 'awaiting_callback' : 'manual_review',
+            'status' => $outcome === 'failed' ? 'failed' : 'pending',
+            'reconciliation_status' => ['accepted' => 'awaiting_callback', 'failed' => 'confirmed_failure', 'uncertain' => 'manual_review'][$outcome],
             'disbursement_id' => $newId,
             'retry_of_disbursement_id' => $disbursementId,
             'transaction_ref' => $result['transaction_ref'] ?? $providerReference,
+            'message' => $result['message'] ?? null,
         ];
     }
 
-    public function resolveManually(int $disbursementId, string $outcome, string $evidence, int $actorUserId): array
+    public function resolveManually(int $disbursementId, string $outcome, string $evidence, int $actorUserId, string $providerReceipt = ''): array
     {
         if (!in_array($outcome, ['confirmed_success', 'confirmed_failure'], true)) {
             throw new RuntimeException('Manual outcome must be confirmed_success or confirmed_failure.');
@@ -261,6 +354,9 @@ class KcbTransferReconciliationService
             throw new RuntimeException('Provide the bank statement/reference evidence used for manual reconciliation.');
         }
         $row = $this->find($disbursementId);
+        if ($row && $row['channel'] === 'mpesa_b2c') {
+            return $this->resolveMpesaManually($row, $outcome, $evidence, $actorUserId, $providerReceipt);
+        }
         if (!$row || $row['channel'] !== 'kcb_bank') throw new RuntimeException('KCB disbursement not found.');
         if ($outcome === 'confirmed_success') {
             if ($row['status'] === 'failed') throw new RuntimeException('A failed transfer cannot be manually changed to success without provider support review.');
@@ -276,6 +372,39 @@ class KcbTransferReconciliationService
         $this->resolveException($disbursementId, $actorUserId, $evidence);
         $this->audit($disbursementId, $actorUserId, 'manual_resolution', $row['reconciliation_status'], $outcome, ['evidence' => $evidence]);
         return ['disbursement_id' => $disbursementId, 'reconciliation_status' => $outcome];
+    }
+
+    /**
+     * An M-Pesa payout with no result (queue timeout, lost submission
+     * response) is settled from the M-Pesa statement. The outcome goes
+     * through the B2C result handler so the business record and journal
+     * close exactly as a Safaricom result would close them.
+     */
+    private function resolveMpesaManually(array $row, string $outcome, string $evidence, int $actorUserId, string $receipt): array
+    {
+        if (in_array($row['status'], ['completed', 'failed', 'cancelled'], true)) {
+            throw new RuntimeException('This M-Pesa payout is already settled.');
+        }
+        $receipt = strtoupper(trim($receipt));
+        if ($outcome === 'confirmed_success' && !preg_match('/^[A-Z0-9]{8,12}$/', $receipt)) {
+            throw new RuntimeException('Enter the M-Pesa receipt number shown on the statement.');
+        }
+        $payload = ['Result' => [
+            'ResultCode' => $outcome === 'confirmed_success' ? 0 : 1,
+            'ResultDesc' => 'Manually reconciled: ' . trim($evidence),
+            'OriginatorConversationID' => $row['originator_conversation_id'],
+            'ConversationID' => $row['conversation_id'] ?: $row['originator_conversation_id'],
+            'TransactionID' => $outcome === 'confirmed_success' ? $receipt : null,
+            'ResultParameters' => ['ResultParameter' => [['Key' => 'TransactionAmount', 'Value' => (float) $row['amount']]]],
+        ]];
+        $result = ServiceContractBroker::contract('App\API\Modules\payments\PaymentsAPI')->processMpesaB2CCallback($payload, ['__source' => 'manual_reconciliation']);
+        if ((int) ($result['ResultCode'] ?? 1) !== 0) {
+            throw new RuntimeException('The M-Pesa payout could not be settled: ' . ($result['ResultDesc'] ?? 'unknown error'));
+        }
+        $this->db->prepare("UPDATE kcb_disbursement_exceptions SET resolved_by=?,resolution_notes=? WHERE disbursement_id=?")
+            ->execute([$actorUserId ?: null, substr($evidence, 0, 500), (int) $row['id']]);
+        $this->audit((int) $row['id'], $actorUserId, 'manual_resolution', $row['reconciliation_status'], $outcome, ['evidence' => $evidence, 'receipt' => $receipt]);
+        return ['disbursement_id' => (int) $row['id'], 'reconciliation_status' => $outcome];
     }
 
     private function applyInquiryResult(array $row, array $result, ?int $actorUserId, string $source): void
@@ -342,13 +471,18 @@ class KcbTransferReconciliationService
         ]);
     }
 
-    private function raiseException(int $disbursementId, string $code, string $reason): void
+    private function openException(int $disbursementId, string $code, string $reason): void
     {
         $stmt = $this->db->prepare("INSERT INTO kcb_disbursement_exceptions
             (disbursement_id,exception_code,reason,status,first_detected_at,last_detected_at)
             VALUES (?,?,?,'open',NOW(),NOW())
             ON DUPLICATE KEY UPDATE exception_code=VALUES(exception_code),reason=VALUES(reason),status='open',last_detected_at=NOW(),resolved_by=NULL,resolved_at=NULL,resolution_notes=NULL");
         $stmt->execute([$disbursementId, $code, substr($reason, 0, 500)]);
+    }
+
+    private function raiseException(int $disbursementId, string $code, string $reason): void
+    {
+        $this->openException($disbursementId, $code, $reason);
         $this->db->prepare("UPDATE disbursement_transactions SET reconciliation_status='exception',next_status_inquiry_at=NULL WHERE id=? AND status NOT IN ('completed','failed')")
             ->execute([$disbursementId]);
     }
@@ -378,8 +512,8 @@ class KcbTransferReconciliationService
                 ->execute([$accepted ? 'processing' : 'failed', $reference, $newId, $row['payslip_id']]);
         }
         if (!empty($row['expense_id'])) {
-            $this->db->prepare("UPDATE parent_refund_requests SET disbursement_id=?,status=?,provider_reference=?,updated_at=NOW() WHERE id=?")
-                ->execute([$newId, $accepted ? 'payment_pending' : 'failed', $reference, $row['id']]);
+            $this->db->prepare("UPDATE supplier_payment_requests SET disbursement_id=?,status=? WHERE disbursement_id=?")
+                ->execute([$newId, $accepted ? 'payment_pending' : 'failed', $row['id']]);
             $this->db->prepare("UPDATE expenses SET status=? WHERE id=?")
                 ->execute([$accepted ? 'payment_pending' : 'approved', $row['expense_id']]);
         }
