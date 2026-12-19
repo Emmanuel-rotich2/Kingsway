@@ -3242,6 +3242,38 @@ class Orchestrator:
             ]
             if labels:
                 lines.append("Active filters: " + ", ".join(labels))
+        # Already-filled form inputs (and nested page_context from the
+        # browser). Drafts and page answers must use these facts rather than
+        # inventing learner/staff details.
+        form_fields = context.get("form_fields")
+        nested = context.get("page_context")
+        if not isinstance(form_fields, list) and isinstance(nested, dict):
+            form_fields = nested.get("form_fields")
+        if isinstance(nested, dict):
+            for key, prefix in (
+                ("title", "Page title"),
+                ("modalTitle", "Open form"),
+                ("route", "Route"),
+            ):
+                value = str(nested.get(key) or "").strip()
+                if value:
+                    lines.append(f"{prefix}: {value[:120]}")
+            field = nested.get("field")
+            if isinstance(field, dict):
+                flabel = str(field.get("label") or field.get("name") or "").strip()
+                if flabel:
+                    lines.append(f"Focused field: {flabel[:80]}")
+        if isinstance(form_fields, list) and form_fields:
+            facts = []
+            for item in form_fields[:24]:
+                if not isinstance(item, dict):
+                    continue
+                flabel = str(item.get("label") or "").strip()
+                fvalue = str(item.get("value") or "").strip()
+                if flabel and fvalue:
+                    facts.append(f"{flabel[:80]}={fvalue[:120]}")
+            if facts:
+                lines.append("Filled form fields: " + "; ".join(facts))
         # Server-side catalog entry: what this screen IS (label, domain,
         # components, role access) — resolved by PHP, not claimed by the
         # browser, so page-guidance answers are grounded in the real page.

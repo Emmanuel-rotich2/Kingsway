@@ -3190,6 +3190,24 @@ class DashboardController extends BaseController
                 }
                 if ($filt) $safePc['filters'] = $filt;
             }
+            // Sibling form values the operator already typed — used so inline
+            // drafts and the page assistant ground answers in filled inputs
+            // instead of inventing facts. Never accepts passwords/secrets
+            // (the browser omits them; we still drop suspicious labels).
+            if (!empty($pc['form_fields']) && is_array($pc['form_fields'])) {
+                $fields = [];
+                foreach (array_slice($pc['form_fields'], 0, 24) as $it) {
+                    if (!is_array($it)) continue;
+                    $label = mb_substr(trim((string) ($it['label'] ?? '')), 0, 80);
+                    $val = mb_substr(trim((string) ($it['value'] ?? '')), 0, 240);
+                    if ($label === '' || $val === '') continue;
+                    if (preg_match('/password|passcode|pin|otp|secret|token|credential|api[_ -]?key/i', $label . $val)) {
+                        continue;
+                    }
+                    $fields[] = ['label' => $label, 'value' => $val];
+                }
+                if ($fields) $safePc['form_fields'] = $fields;
+            }
             if ($safePc) $context['page_context'] = $safePc;
         }
         if (!empty($data['user_memory']) && is_array($data['user_memory'])) {

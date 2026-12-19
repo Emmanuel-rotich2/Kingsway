@@ -54,6 +54,62 @@ def _bounded_filter_map(value: object) -> dict[str, str]:
     return out
 
 
+_SECRET_FIELD_RE = re.compile(
+    r"password|passcode|pin|otp|secret|token|credential|api[_ -]?key",
+    re.IGNORECASE,
+)
+
+
+def _bounded_form_fields(value: object) -> list[dict[str, str]]:
+    """Sibling form values the operator already typed (for grounded drafts)."""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value[:24]:
+        if not isinstance(item, dict):
+            continue
+        label = _bounded_label(item.get("label"), 80)
+        raw = _bounded_label(item.get("value"), 240)
+        if not label or not raw:
+            continue
+        if _SECRET_FIELD_RE.search(label) or _SECRET_FIELD_RE.search(raw):
+            continue
+        out.append({"label": label, "value": raw})
+    return out
+
+
+def _bounded_page_context(value: object) -> dict[str, object]:
+    """Keep the browser page_context envelope bounded and secret-free."""
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, object] = {}
+    for key in ("route", "title", "modalTitle", "module"):
+        label = _bounded_label(value.get(key), 120)
+        if label:
+            out[key] = label
+    field = value.get("field")
+    if isinstance(field, dict):
+        mapped = _bounded_label_map(field, ("id", "name", "label", "type"), 80)
+        if mapped:
+            out["field"] = mapped
+    filters = value.get("filters")
+    if isinstance(filters, list):
+        filt: list[dict[str, str]] = []
+        for item in filters[:8]:
+            if not isinstance(item, dict):
+                continue
+            name = _bounded_label(item.get("name"), 40)
+            val = _bounded_label(item.get("value"), 60)
+            if name:
+                filt.append({"name": name, "value": val})
+        if filt:
+            out["filters"] = filt
+    form_fields = _bounded_form_fields(value.get("form_fields"))
+    if form_fields:
+        out["form_fields"] = form_fields
+    return out
+
+
 def bearer_authorized(headers, secret: str) -> bool:
     if not secret:
         return False
@@ -169,6 +225,18 @@ def ensure_staff_context(context: dict) -> dict:
                 40,
             ),
         },
+        # Nested browser page_context (route title, focused field, form
+        # sibling values). Labels the operator already typed — not a second
+        # data path. Secrets are dropped below.
+        "page_context": _bounded_page_context(context.get("page_context")),
+        "form_fields": _bounded_form_fields(
+            context.get("form_fields")
+            or (
+                (context.get("page_context") or {}).get("form_fields")
+                if isinstance(context.get("page_context"), dict)
+                else None
+            )
+        ),
     }
 
 
