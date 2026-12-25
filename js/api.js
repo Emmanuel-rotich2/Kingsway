@@ -8350,15 +8350,11 @@ window.API = {
 
     // KCB callbacks
     kcbValidation: async (data) =>
-      apiCall("/payments/kcb-validation", "POST", data),
+      apiCall("/ipn/1.0.0/validation", "POST", data),
     kcbTransferCallback: async (data) =>
       apiCall("/payments/kcb-transfer-callback", "POST", data),
     kcbNotification: async (data) =>
-      apiCall("/payments/kcb-notification", "POST", data),
-
-    // Bank webhook
-    bankWebhook: async (data) =>
-      apiCall("/payments/bank-webhook", "POST", data),
+      apiCall("/ipn/1.0.0/account-notification", "POST", data),
 
     // Unmatched M-Pesa payments (for reconciliation)
     getUnmatchedMpesa: async (params = {}) =>

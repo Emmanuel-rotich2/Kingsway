@@ -4666,22 +4666,42 @@ final class PrintService
         // Transport and uniforms are paid to their own collection routes.
         try {
             $other = $db->query(
-                "SELECT r.purpose, r.collection_product, r.account_identifier, p.code AS provider_code
-                   FROM payment_collection_routes r
+                "SELECT r.purpose, r.collection_product, r.account_identifier, p.code AS provider_code,
+                        sfa.account_identifier AS settlement_account_identifier
+                   FROM " . ReadReplicaService::qualifiedRef("payment_collection_routes") . " r
                    JOIN payment_providers p ON p.id = r.provider_id
+                   JOIN " . ReadReplicaService::qualifiedRef("school_financial_accounts") . " sfa
+                     ON sfa.id = COALESCE(r.settlement_financial_account_id, r.financial_account_id)
                   WHERE r.active = 1 AND r.show_on_fee_structure = 1 AND r.purpose IN ('transport', 'uniforms')
-                    AND r.collection_product IN ('paybill', 'till', 'buni')
+                    AND r.collection_product IN ('paybill', 'till', 'buni', 'bank_collection')
                   ORDER BY r.purpose, r.display_order"
             )->fetchAll(\PDO::FETCH_ASSOC);
-            $byPurpose = [];
+            $transportBank = [];
+            $transportLiquid = [];
+            $uniformWays = [];
             foreach ($other as $route) {
-                $how = $route['collection_product'] === 'buni'
-                    ? 'KCB Lipa Karo ' . $route['account_identifier']
-                    : ($route['collection_product'] === 'till' ? 'Till ' : 'Paybill ') . $route['account_identifier'];
-                $byPurpose[$route['purpose'] === 'uniforms' ? 'Uniform' : 'Transport'][] = $how;
+                if ($route['purpose'] === 'uniforms') {
+                    $uniformWays[] = $route['collection_product'] === 'buni'
+                        ? 'KCB Lipa Karo ' . $route['account_identifier']
+                        : ($route['collection_product'] === 'till' ? 'Till ' : ($route['collection_product'] === 'bank_collection' ? 'account ' : 'Paybill ')) . $route['account_identifier'];
+                    continue;
+                }
+                if ($route['collection_product'] === 'bank_collection') {
+                    $transportBank[] = $route['settlement_account_identifier'] ?: $route['account_identifier'];
+                } else {
+                    $transportLiquid[] = $route['collection_product'] === 'buni'
+                        ? 'KCB Lipa Karo ' . $route['account_identifier']
+                        : ($route['collection_product'] === 'till' ? 'Till ' : 'Paybill ') . $route['account_identifier'];
+                }
             }
-            foreach ($byPurpose as $label => $ways) {
-                $notes[] = $label . ' is paid separately from school fees: ' . implode(' or ', array_unique($ways)) . ', with the learner admission number as the account number.';
+            if ($transportBank) {
+                $notes[] = 'Transport cash, cheque or bursary is deposited at a KCB branch, agent or ATM to account ' . implode(' or ', array_unique($transportBank)) . ', using the learner admission number as the reference.';
+            }
+            if ($transportLiquid) {
+                $notes[] = 'Transport on Lipa Karo, STK Push or SIM toolkit is paid separately from school fees: ' . implode(' or ', array_unique($transportLiquid)) . ', with T- followed by the learner admission number.';
+            }
+            if ($uniformWays) {
+                $notes[] = 'Uniform is paid separately from school fees: ' . implode(' or ', array_unique($uniformWays)) . ', with U- followed by the learner admission number.';
             }
         } catch (\Exception $e) {
             // The payment boxes above still show the school-fee routes.

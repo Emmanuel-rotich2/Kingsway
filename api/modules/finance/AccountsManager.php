@@ -185,7 +185,7 @@ class AccountsManager extends BaseAPI
         $routeChannel = $this->db->prepare('INSERT IGNORE INTO payment_collection_route_channels (route_id,channel_id) SELECT ?,fc.id FROM financial_channels fc WHERE fc.code=?');
         foreach (array_intersect(['fees','transport','uniforms'], $purposes) as $purpose) {
             $prefix = $purpose === 'transport' ? 'TRN' : ($purpose === 'uniforms' ? 'U' : 'FEE');
-            $policy = trim((string)($data['reference_policy'] ?? '')) ?: ($purpose === 'fees' ? 'admission_no' : ($purpose === 'transport' ? 'transport_reference' : 'uniform_reference'));
+            $policy = trim((string)($data['reference_policy'] ?? '')) ?: ($purpose === 'fees' || ($purpose === 'transport' && $product === 'bank_collection') ? 'admission_no' : ($purpose === 'transport' ? 'transport_reference' : 'uniform_reference'));
             $label = trim((string)($data['reference_label'] ?? '')) ?: null;
             $route->execute([$providerId,$accountId,$settlementId ?: $accountId,$identifier,$normalizer->accountIdentifier($identifier),$product,$policy,$label,$purpose,$prefix,$priorities[$purpose] ?? 100]);
             $routeId = (int)$this->db->lastInsertId();

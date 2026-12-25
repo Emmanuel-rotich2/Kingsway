@@ -68,33 +68,48 @@ class PaymentRoutingService
         }
         if (!$purpose || !$referenceRow) {
             // Separate transport collection accounts may use the student's
-            // admission number as the customer reference. Same-account
-            // routing still requires an explicit TRN reference.
-            if ($purpose === 'transport' && preg_match('/^TRN-(.+)$/i', $reference)) {
-                // T-<account> is a parent-facing alias. ReferenceNormalizer
-                // has already canonicalized it to TRN-<account>.
-                $admission = trim((string)preg_replace('/^TRN-/i', '', $reference));
-                $s=$this->db->prepare('SELECT id FROM students WHERE admission_no=? AND status IN ("active","enrolled") LIMIT 1'); $s->execute([$admission]); $studentId=(int)$s->fetchColumn();
-                if ($studentId) {
-                    $dup=$this->db->prepare("SELECT id FROM transport_entitlement_payments WHERE provider_reference=? LIMIT 1");
-                    $dup->execute([$providerTransactionId]);
-                    if ($dup->fetchColumn()) {
-                        return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId,'duplicate'=>true];
-                    }
-                    $e=$this->db->prepare("SELECT e.id, e.amount_due, COALESCE((SELECT SUM(a.amount) FROM transport_entitlement_payment_allocations a JOIN transport_entitlement_payments p ON p.id=a.payment_id AND p.payment_status='confirmed' WHERE a.entitlement_id=e.id),0) AS paid FROM " . ReadReplicaService::qualifiedRef("student_transport_entitlements") . " e JOIN transport_entitlement_periods p ON p.id=e.period_id WHERE e.student_id=? AND e.entitlement_status='active' AND p.period_start<=CURDATE() AND p.period_end>=CURDATE() ORDER BY DATEDIFF(p.period_end,p.period_start) ASC,e.id DESC LIMIT 1"); $e->execute([$studentId]); $ent=$e->fetch(PDO::FETCH_ASSOC);
-                    $entitlementId=(int)($ent['id'] ?? 0);
-                    $remaining = $ent ? max(0, (float)$ent['amount_due'] - (float)$ent['paid']) : 0;
-                    $financialAccountId = $this->accountFinancialId($providerId, $accountIdentifier, 'transport');
-                    if ($entitlementId && $financialAccountId) {
-                        if ($amount > $remaining + 0.01) {
-                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','Transport payment exceeds the active entitlement balance',$payload);
+            // admission number as the customer reference. Host-to-host cash
+            // deposits credit that account directly; the IPN then carries the
+            // settlement account and the bare admission number. Same-account
+            // routing still requires an explicit TRN/T- reference.
+            if ($purpose === 'transport') {
+                $admission = '';
+                if (preg_match('/^TRN-(.+)$/i', $reference, $transportMatch)) {
+                    // T-<admission> is a parent-facing alias. ReferenceNormalizer
+                    // has already canonicalized it to TRN-<admission>.
+                    $admission = trim((string) $transportMatch[1]);
+                } elseif ($routePurpose === 'transport') {
+                    $admission = $rawReference;
+                }
+                if ($admission !== '') {
+                    $s=$this->db->prepare('SELECT id FROM students WHERE admission_no=? AND status IN ("active","enrolled") LIMIT 1'); $s->execute([$admission]); $studentId=(int)$s->fetchColumn();
+                    if ($studentId) {
+                        $dup=$this->db->prepare("SELECT id FROM transport_entitlement_payments WHERE provider_reference=? LIMIT 1");
+                        $dup->execute([$providerTransactionId]);
+                        if ($dup->fetchColumn()) {
+                            return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId,'duplicate'=>true];
                         }
-                        try {
-                            if ((new TransportPaymentService($this->db))->reconcileEntitlement($entitlementId,$studentId,$amount,$providerCode,$providerTransactionId,$financialAccountId)) {
-                                return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId];
+                        $e=$this->db->prepare("SELECT e.id, e.amount_due, COALESCE((SELECT SUM(a.amount) FROM transport_entitlement_payment_allocations a JOIN transport_entitlement_payments p ON p.id=a.payment_id AND p.payment_status='confirmed' WHERE a.entitlement_id=e.id),0) AS paid FROM " . ReadReplicaService::qualifiedRef("student_transport_entitlements") . " e JOIN transport_entitlement_periods p ON p.id=e.period_id WHERE e.student_id=? AND e.entitlement_status='active' AND p.period_start<=CURDATE() AND p.period_end>=CURDATE() ORDER BY DATEDIFF(p.period_end,p.period_start) ASC,e.id DESC LIMIT 1"); $e->execute([$studentId]); $ent=$e->fetch(PDO::FETCH_ASSOC);
+                        $entitlementId=(int)($ent['id'] ?? 0);
+                        $remaining = $ent ? max(0, (float)$ent['amount_due'] - (float)$ent['paid']) : 0;
+                        $financialAccountId = $this->accountFinancialId($providerId, $accountIdentifier, 'transport');
+                        if ($entitlementId && $financialAccountId) {
+                            if ($amount > $remaining + 0.01) {
+                                return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','Transport payment exceeds the active entitlement balance',$payload);
                             }
-                        } catch (\Throwable $error) {
-                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport',$error->getMessage(),$payload);
+                            try {
+                                if ((new TransportPaymentService($this->db))->reconcileEntitlement($entitlementId,$studentId,$amount,$providerCode,$providerTransactionId,$financialAccountId)) {
+                                    return ['status'=>'processed','purpose'=>'transport','student_id'=>$studentId,'reference'=>$reference,'provider_transaction_id'=>$providerTransactionId];
+                                }
+                            } catch (\Throwable $error) {
+                                return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport',$error->getMessage(),$payload);
+                            }
+                        }
+                        if (!$entitlementId) {
+                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','No active transport entitlement for this learner',$payload);
+                        }
+                        if (!$financialAccountId) {
+                            return $this->unmatched($providerId,$providerTransactionId,$accountIdentifier,$amount,$rawReference,$reference,'transport','Transport collection account is not mapped to a financial ledger account',$payload);
                         }
                     }
                 }
@@ -214,7 +229,10 @@ class PaymentRoutingService
     public function listRoutes(): array { return $this->db->query("SELECT r.*,p.code provider_code,sa.account_name settlement_account_name,sa.account_identifier settlement_account_identifier,(SELECT GROUP_CONCAT(DISTINCT fc.code ORDER BY fc.code SEPARATOR ',') FROM " . ReadReplicaService::qualifiedRef("payment_collection_route_channels") . " rch JOIN financial_channels fc ON fc.id=rch.channel_id WHERE rch.route_id=r.id) route_channels FROM " . ReadReplicaService::qualifiedRef("payment_collection_routes") . " r JOIN payment_providers p ON p.id=r.provider_id LEFT JOIN " . ReadReplicaService::qualifiedRef("school_financial_accounts") . " sa ON sa.id=COALESCE(r.settlement_financial_account_id,r.financial_account_id) WHERE r.active=1 ORDER BY p.code,r.account_identifier,r.purpose")->fetchAll(PDO::FETCH_ASSOC); }
 
     public function isConfiguredAccount(string $providerCode, ?string $account): bool
-    { if (!$account) return false; $pid=$this->providerId($providerCode); $normalized=$this->normalizer->accountIdentifier($account); $s=$this->db->prepare('SELECT 1 FROM payment_collection_routes WHERE provider_id=? AND normalized_account_identifier=? AND active=1 LIMIT 1'); $s->execute([$pid,$normalized]); return (bool)$s->fetchColumn(); }
+    {
+        if (!$account) return false;
+        return $this->matchRoute($this->providerId($providerCode), $this->normalizer->accountIdentifier($account)) !== null;
+    }
 
     /**
      * Read-only validation resolution: which ledger should a payment for this
@@ -259,6 +277,17 @@ class PaymentRoutingService
                 $purpose = 'fees';
             }
         }
+        if ($studentId <= 0 && !$referenceRow && $purpose === 'transport') {
+            // Host-to-host deposits and T-/TRN- liquid-money references both
+            // identify the learner by admission number on a transport account.
+            $admission = $rawReference;
+            if (preg_match('/^TRN-(.+)$/i', $reference, $transportMatch)) {
+                $admission = trim((string) $transportMatch[1]);
+            }
+            $s = $this->db->prepare('SELECT id FROM students WHERE admission_no=? AND status IN ("active","enrolled") LIMIT 1');
+            $s->execute([$admission]);
+            $studentId = (int) $s->fetchColumn();
+        }
 
         if ($purpose === null && $studentId > 0) {
             $purpose = 'fees';
@@ -283,26 +312,22 @@ class PaymentRoutingService
         $collectionAccountIdentifier = null;
         if ($purpose !== null) {
             if ($accountIdentifier !== '') {
-                $c = $this->db->prepare(
-                    'SELECT COALESCE(s.account_identifier, r.account_identifier) AS destination
-                     FROM payment_collection_routes r
-                     LEFT JOIN school_financial_accounts s ON s.id = r.settlement_financial_account_id
-                     WHERE r.provider_id=? AND r.normalized_account_identifier=? AND r.active=1 AND r.purpose=?
-                     ORDER BY r.id LIMIT 1'
-                );
-                $c->execute([$providerId, $accountIdentifier, $purpose]);
-                $collectionAccountIdentifier = $c->fetchColumn() ?: null;
+                $matched = $this->matchRoute($providerId, $accountIdentifier, $purpose);
+                $collectionAccountIdentifier = $matched['destination'] ?? null;
             }
             if (!$collectionAccountIdentifier) {
                 $c = $this->db->prepare(
-                    'SELECT COALESCE(s.account_identifier, r.account_identifier) AS destination
-                     FROM payment_collection_routes r
-                     LEFT JOIN school_financial_accounts s ON s.id = r.settlement_financial_account_id
-                     WHERE r.provider_id=? AND r.active=1 AND r.purpose=?
-                     ORDER BY r.priority ASC, r.id ASC LIMIT 1'
+                    'SELECT COALESCE(settlement_financial_account_id, financial_account_id) AS financial_account_id, account_identifier
+                     FROM ' . ReadReplicaService::qualifiedRef('payment_collection_routes') . '
+                     WHERE provider_id=? AND active=1 AND purpose=?
+                     ORDER BY priority ASC, id ASC LIMIT 1'
                 );
                 $c->execute([$providerId, $purpose]);
-                $collectionAccountIdentifier = $c->fetchColumn() ?: null;
+                $route = $c->fetch(PDO::FETCH_ASSOC) ?: null;
+                if ($route) {
+                    $collectionAccountIdentifier = $this->accountIdentifierFor((int) $route['financial_account_id'])
+                        ?: (string) $route['account_identifier'];
+                }
             }
         }
 
@@ -332,7 +357,7 @@ class PaymentRoutingService
         if (!$accountRow) throw new RuntimeException('Selected school account was not found.');
         $code=(string)($data['provider_code']??$accountRow['provider_code']??''); $accountIdentifier=trim((string)($data['account_identifier']??$accountRow['account_identifier']??'')); $displayName=trim((string)($data['display_name']??'')); $prefix=trim((string)($data['reference_prefix']??($purpose==='transport'?'TRN':($purpose==='uniforms'?'U':'FEE'))));
         if (!$code || $accountIdentifier==='' || $prefix==='') throw new RuntimeException('Provider, collection identifier and reference prefix are required.');
-        $pid=$this->providerId($code); $normalized=$this->normalizer->accountIdentifier($accountIdentifier); $settlement=(int)($data['settlement_financial_account_id']??$accountRow['settlement_financial_account_id']??$financialAccountId); $product=(string)($data['collection_product']??'bank_collection'); $policy=(string)($data['reference_policy']??($purpose==='fees'?'admission_no':($purpose==='transport'?'transport_reference':'uniform_reference')));
+        $pid=$this->providerId($code); $normalized=$this->normalizer->accountIdentifier($accountIdentifier); $settlement=(int)($data['settlement_financial_account_id']??$accountRow['settlement_financial_account_id']??$financialAccountId); $product=(string)($data['collection_product']??'bank_collection'); $policy=(string)($data['reference_policy']??($purpose==='fees' || ($purpose==='transport' && (($data['collection_product']??'bank_collection')==='bank_collection'))?'admission_no':($purpose==='transport'?'transport_reference':'uniform_reference')));
         $priority=max(0,(int)($data['priority']??100));
         if (in_array($product,['paybill','till','buni'],true) && $settlement<=0) throw new RuntimeException('A Paybill, Till or Buni point must have a settlement school account.');
         $this->db->beginTransaction();
@@ -530,10 +555,120 @@ class PaymentRoutingService
     }
 
     private function providerId(string $code): int { $code = ProviderCodes::canonical($code); $env = defined('APP_ENV') ? (string)constant('APP_ENV') : 'sandbox'; $s=$this->db->prepare('SELECT id FROM payment_providers WHERE code=? AND active=1 ORDER BY environment=IF(?="production", "production", "sandbox") DESC,id LIMIT 1'); $s->execute([$code,$env]); $id=$s->fetchColumn(); if (!$id) { $s2=$this->db->prepare('SELECT id FROM payment_providers WHERE code=? AND active=1 ORDER BY id LIMIT 1'); $s2->execute([$code]); $id=$s2->fetchColumn(); } if (!$id) throw new RuntimeException('Payment provider is not configured: '.$code); return (int)$id; }
-    private function accountPurpose(int $providerId,string $account): ?string { if ($account==='') return null; $s=$this->db->prepare('SELECT purpose FROM payment_collection_routes WHERE provider_id=? AND normalized_account_identifier=? AND active=1'); $s->execute([$providerId,$account]); $rows=$s->fetchAll(PDO::FETCH_COLUMN); if (count($rows)===1) return (string)$rows[0]; if ($this->providerCode($providerId)==='generic_bank') { $s=$this->db->prepare('SELECT purpose FROM payment_collection_routes WHERE normalized_account_identifier=? AND active=1'); $s->execute([$account]); $rows=$s->fetchAll(PDO::FETCH_COLUMN); } return count($rows)===1?(string)$rows[0]:null; }
+    private function accountPurpose(int $providerId,string $account): ?string
+    {
+        $matched = $this->matchRoute($providerId, $account);
+        return $matched['purpose'] ?? null;
+    }
+
+    /**
+     * Match a collection point or the school settlement account that a
+     * host-to-host deposit actually credits. KCB validation may identify the
+     * biller with organizationReference; the later IPN carries
+     * creditAccountIdentifier, which can be either the collection point or
+     * the credited school account.
+     *
+     * @return array{id:int,purpose:string,financial_account_id:int,destination:string,normalized_account_identifier:string}|null
+     */
+    private function matchRoute(int $providerId, string $account, ?string $purpose = null): ?array
+    {
+        if ($account === '') {
+            return null;
+        }
+        $routes = ReadReplicaService::qualifiedRef('payment_collection_routes');
+        $sql = "SELECT id, purpose,
+                       COALESCE(settlement_financial_account_id, financial_account_id) AS financial_account_id,
+                       account_identifier, normalized_account_identifier
+                FROM {$routes}
+                WHERE active=1 AND normalized_account_identifier=?";
+        $params = [$account];
+        if ($this->providerCode($providerId) !== 'generic_bank') {
+            $sql .= ' AND provider_id=?';
+            $params[] = $providerId;
+        }
+        if ($purpose !== null) {
+            $sql .= ' AND purpose=?';
+            $params[] = $purpose;
+        }
+        $sql .= ' ORDER BY priority ASC, id ASC';
+        $s = $this->db->prepare($sql);
+        $s->execute($params);
+        $rows = $s->fetchAll(PDO::FETCH_ASSOC);
+
+        if ($rows === []) {
+            $accountId = $this->financialAccountIdByIdentifier($account);
+            if ($accountId) {
+                $sql = "SELECT id, purpose,
+                               COALESCE(settlement_financial_account_id, financial_account_id) AS financial_account_id,
+                               account_identifier, normalized_account_identifier
+                        FROM {$routes}
+                        WHERE active=1
+                          AND (settlement_financial_account_id=? OR financial_account_id=?)";
+                $params = [$accountId, $accountId];
+                if ($this->providerCode($providerId) !== 'generic_bank') {
+                    $sql .= ' AND provider_id=?';
+                    $params[] = $providerId;
+                }
+                if ($purpose !== null) {
+                    $sql .= ' AND purpose=?';
+                    $params[] = $purpose;
+                }
+                $sql .= ' ORDER BY priority ASC, id ASC';
+                $s = $this->db->prepare($sql);
+                $s->execute($params);
+                $rows = $s->fetchAll(PDO::FETCH_ASSOC);
+            }
+        }
+
+        if ($rows === []) {
+            return null;
+        }
+        $purposes = array_values(array_unique(array_map(static fn(array $row): string => (string) $row['purpose'], $rows)));
+        if (count($purposes) !== 1) {
+            return null;
+        }
+        $row = $rows[0];
+        $financialAccountId = (int) $row['financial_account_id'];
+        return [
+            'id' => (int) $row['id'],
+            'purpose' => (string) $row['purpose'],
+            'financial_account_id' => $financialAccountId,
+            'destination' => $this->accountIdentifierFor($financialAccountId) ?: (string) $row['account_identifier'],
+            'normalized_account_identifier' => (string) $row['normalized_account_identifier'],
+        ];
+    }
+
+    private function financialAccountIdByIdentifier(string $account): ?int
+    {
+        $s = $this->db->prepare(
+            'SELECT id FROM ' . ReadReplicaService::qualifiedRef('school_financial_accounts') . '
+             WHERE normalized_account_identifier=? LIMIT 1'
+        );
+        $s->execute([$account]);
+        $id = $s->fetchColumn();
+        return $id ? (int) $id : null;
+    }
+
+    private function accountIdentifierFor(int $financialAccountId): ?string
+    {
+        if ($financialAccountId <= 0) {
+            return null;
+        }
+        $s = $this->db->prepare(
+            'SELECT account_identifier FROM ' . ReadReplicaService::qualifiedRef('school_financial_accounts') . '
+             WHERE id=? LIMIT 1'
+        );
+        $s->execute([$financialAccountId]);
+        $identifier = $s->fetchColumn();
+        return $identifier !== false && $identifier !== null && $identifier !== '' ? (string) $identifier : null;
+    }
     private function reference(string $ref): ?array { $normalized=$this->normalizer->reference($ref); if ($normalized==='') return null; $s=$this->db->prepare('SELECT * FROM payment_routing_references WHERE (normalized_reference=? OR reference=?) AND status IN ("active","consumed") AND (expires_at IS NULL OR expires_at>=NOW()) LIMIT 1'); $s->execute([$normalized,$ref]); return $s->fetch(PDO::FETCH_ASSOC) ?: null; }
     private function prefixPurpose(string $ref): ?string { return $this->normalizer->purposeFromReference($ref); }
-    private function accountFinancialId(int $providerId, string $account, ?string $purpose = null): ?int { if ($account==='') return null; $sql='SELECT COALESCE(settlement_financial_account_id,financial_account_id) FROM payment_collection_routes WHERE provider_id=? AND normalized_account_identifier=? AND active=1'; $params=[$providerId,$account]; if ($purpose!==null) { $sql.=' AND purpose=?'; $params[]=$purpose; } $sql.=' ORDER BY id LIMIT 1'; $s=$this->db->prepare($sql); $s->execute($params); $id=$s->fetchColumn(); if (!$id && $this->providerCode($providerId)==='generic_bank') { $sql='SELECT COALESCE(settlement_financial_account_id,financial_account_id) FROM payment_collection_routes WHERE normalized_account_identifier=? AND active=1'; $params=[$account]; if ($purpose!==null) { $sql.=' AND purpose=?'; $params[]=$purpose; } $sql.=' ORDER BY id LIMIT 1'; $s=$this->db->prepare($sql); $s->execute($params); $id=$s->fetchColumn(); } return $id ? (int)$id : null; }
+    private function accountFinancialId(int $providerId, string $account, ?string $purpose = null): ?int
+    {
+        $matched = $this->matchRoute($providerId, $account, $purpose);
+        return ($matched && $matched['financial_account_id'] > 0) ? $matched['financial_account_id'] : null;
+    }
     private function providerCode(int $providerId): string { $s=$this->db->prepare('SELECT code FROM payment_providers WHERE id=?'); $s->execute([$providerId]); return (string)$s->fetchColumn(); }
     private function channelCode(string $providerCode, array $payload): string
     {
@@ -555,9 +690,8 @@ class PaymentRoutingService
     }
     private function routeAllowsChannel(int $providerId, string $account, string $purpose, string $channel): bool
     {
-        $s=$this->db->prepare('SELECT r.id FROM payment_collection_routes r WHERE r.provider_id=? AND r.normalized_account_identifier=? AND r.purpose=? AND r.active=1 LIMIT 1');
-        $s->execute([$providerId,$account,$purpose]); $routeId=(int)$s->fetchColumn();
-        if (!$routeId && $this->providerCode($providerId)==='generic_bank') { $s=$this->db->prepare('SELECT r.id FROM payment_collection_routes r WHERE r.normalized_account_identifier=? AND r.purpose=? AND r.active=1 LIMIT 1'); $s->execute([$account,$purpose]); $routeId=(int)$s->fetchColumn(); }
+        $matched = $this->matchRoute($providerId, $account, $purpose);
+        $routeId = (int) ($matched['id'] ?? 0);
         if (!$routeId) return false;
         $count=$this->db->prepare('SELECT COUNT(*) FROM payment_collection_route_channels WHERE route_id=?'); $count->execute([$routeId]);
         if (!(int)$count->fetchColumn()) return true;
