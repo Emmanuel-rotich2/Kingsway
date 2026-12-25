@@ -37,7 +37,9 @@ function loadSchoolIdentity(?\PDO $db): void
                 $principalTitle = trim((string) ($leader['principal_title'] ?? ''));
             }
         } catch (\Throwable $e) {
-            \App\API\Services\Logger::legacyError('[SchoolIdentity] Database identity lookup failed.');
+            $code = $e instanceof \PDOException ? (string) ($e->errorInfo[0] ?? $e->getCode()) : (string) $e->getCode();
+            \App\API\Services\Logger::legacyError('[SchoolIdentity] Database identity lookup failed (' . get_class($e) . ' ' . $code
+                . ', driver ' . (string) $db->getAttribute(\PDO::ATTR_DRIVER_NAME) . ').');
         }
     }
 
@@ -57,7 +59,6 @@ function loadSchoolIdentity(?\PDO $db): void
     if (!defined('SCHOOL_WEBSITE')) {
         define('SCHOOL_WEBSITE', trim((string) ($profile['website'] ?? '')));
     }
-    if (!defined('SCHOOL_LOGO_PATH')) {
-        define('SCHOOL_LOGO_PATH', trim((string) ($profile['logo_url'] ?? '')));
-    }
+    // SCHOOL_LOGO_PATH is a filesystem path owned by upload_paths.php; the
+    // profile's logo_url is a URL and must not claim that constant.
 }

@@ -312,6 +312,9 @@ class MessageService
             $mail->Password = $this->overlayOrConstant('password', 'SMTP_PASSWORD');
             $mail->SMTPSecure = 'tls';
             $mail->Port = $smtpPort ?: 587;
+            // PHPMailer waits 300 s per SMTP command by default; a dead mail
+            // server would then hold the request, and the ticker job behind it.
+            $mail->Timeout = 20;
             $mail->CharSet = 'UTF-8';
             $mail->Encoding = 'base64';
             $fromEmail = $this->overlayOrConstant('from_email', 'SMTP_FROM_EMAIL');
