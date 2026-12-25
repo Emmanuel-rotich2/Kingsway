@@ -3170,7 +3170,7 @@ window.AI_PAGE_TASKS = {
         "Draft/rewrite/summarize text fields; explain field meaning/required format; checklist before submit; never auto-submit. Finance mode: verify amounts/dates/references; highlight variances; human confirmation before postin User need: Capture accurate information with minimal friction.. Route: bank_accounts. Keep response role-specific, actionable, and safe."
       ]
     ],
-    "10": [
+    "4": [
       [
         "Review and understand School Bank Accounts",
         "Summarize page state; highlight anomalies/priorities; explain metrics/records; suggest next best action for this role. Finance mode: verify amounts/dates/references; highlight variances; human confirmation before posting User need: Know current state, priorities, and what needs action in School Bank Accounts.. Route: bank_accounts. Keep response role-specific, actionable, and safe."

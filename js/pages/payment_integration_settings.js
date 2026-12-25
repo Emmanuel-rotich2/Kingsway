@@ -108,17 +108,12 @@ const paymentIntegrationSettingsController = {
   applyRouteRules() {
     const provider = this.el('pisRouteProvider')?.value || '';
     const purpose = this.el('pisRoutePurpose')?.value || 'fees';
-    const product = this.el('pisRouteProduct')?.value || '';
+    let product = this.el('pisRouteProduct')?.value || '';
     const policy = this.el('pisRoutePolicy');
     const help = this.el('pisRouteReferenceHelp');
-    if (policy) {
-      // Parent-facing contract: fees use KPS1; transport uses T-KPS1;
-      // uniforms use U-KPS1. The backend stores the canonical form.
-      policy.value = purpose === 'fees' ? 'admission_no' : (purpose === 'transport' ? 'transport_reference' : 'uniform_reference');
-      policy.disabled = true;
-    }
     if (provider === 'kcb_buni') {
       this.el('pisRouteProduct').value = 'buni';
+      product = 'buni';
       this.el('pisRouteIdentifier').placeholder = 'KCB Buni account / collection identifier';
     } else if (provider === 'payhero') {
       if (!['paybill', 'till', 'bank_collection'].includes(product)) this.el('pisRouteProduct').value = 'paybill';
@@ -136,12 +131,23 @@ const paymentIntegrationSettingsController = {
     this.el('pisRouteChannelsBlock')?.classList.toggle('d-none', provider === 'payhero');
     this.el('pisRoutePayheroBox')?.classList.toggle('d-none', provider !== 'payhero');
     if (provider === 'payhero') this.loadPayheroChannels();
+    if (policy) {
+      // Fees always use the admission number. Transport uses the admission
+      // number on a bank deposit account, and T-KPS1 on Lipa Karo, STK and
+      // SIM toolkit. Uniforms use U-KPS1. The backend stores the canonical form.
+      policy.value = purpose === 'fees' || (purpose === 'transport' && product === 'bank_collection')
+        ? 'admission_no'
+        : (purpose === 'transport' ? 'transport_reference' : 'uniform_reference');
+      policy.disabled = true;
+    }
     if (help) {
       help.textContent = purpose === 'fees'
         ? 'Parents enter the learner admission number only, for example KPS1.'
-        : purpose === 'transport'
-          ? 'Parents enter T-KPS1. The system matches it as canonical TRN-KPS1.'
-          : 'Parents enter U-KPS1. Uniform accumulated payments may use UC-KPS1.';
+        : purpose === 'transport' && product === 'bank_collection'
+          ? 'A branch, agent or ATM deposit uses the transport account and the learner admission number, for example KPS1.'
+          : purpose === 'transport'
+            ? 'Lipa Karo, STK Push and SIM toolkit use T-KPS1. The system matches it as canonical TRN-KPS1.'
+            : 'Parents enter U-KPS1. Uniform accumulated payments may use UC-KPS1.';
     }
     this.renderRouteChannels();
   },

@@ -278,6 +278,125 @@ class KcbFundsTransferService
     }
 
     /**
+     * KCB Account Statement API: the bank's own movements on a school
+     * account for a date range, used to reconcile against school records.
+     *
+     * @param array $data {account_number: string, from: Y-m-d, to: Y-m-d, currency?: string}
+     * @return array {status, account_number, from, to, lines, message, request_payload, response}
+     */
+    public function getAccountStatement(array $data): array
+    {
+        $accountNumber = preg_replace('/\s+/', '', (string) ($data['account_number'] ?? ''));
+        if ($accountNumber === '' || !preg_match('/^[0-9]{6,16}$/', $accountNumber)) {
+            throw new Exception('A valid account number is required for the account statement.');
+        }
+        $from = (string) ($data['from'] ?? '');
+        $to = (string) ($data['to'] ?? '');
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $from) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $to)) {
+            throw new Exception('Statement dates must be YYYY-MM-DD.');
+        }
+
+        $payload = [
+            'companyCode' => $this->companyCode,
+            'accountNumber' => $accountNumber,
+            'currency' => strtoupper(trim((string) ($data['currency'] ?? 'KES'))),
+            'startDate' => $from,
+            'endDate' => $to,
+        ];
+
+        $path = defined('KCB_ACCOUNT_STATEMENT_PATH')
+            ? (string) KCB_ACCOUNT_STATEMENT_PATH
+            : '/accountservices/1.0.0/api/v1/statement';
+
+        $response = $this->requestJson($path, $payload);
+        $flat = $this->flattenResponse($response);
+        $statusCode = (string) ($flat['statusCode'] ?? $flat['status_code'] ?? '');
+        $lines = array_map([$this, 'normalizeStatementLine'], $this->findStatementRows($response));
+        $ok = $statusCode === '0' || ($statusCode === '' && $lines !== []);
+
+        return [
+            'status' => $ok ? 'success' : 'failed',
+            'account_number' => $accountNumber,
+            'from' => $from,
+            'to' => $to,
+            'lines' => $ok ? $lines : [],
+            'message' => (string) ($flat['statusDescription'] ?? $flat['statusMessage'] ?? $flat['message'] ?? ''),
+            'request_payload' => $payload,
+            'response' => $response,
+        ];
+    }
+
+    /**
+     * KCB Transaction Query API (core-banking TransactionInfo): looks up one
+     * transaction by its bank reference, whatever channel it came through.
+     *
+     * @param array $data {reference: string, reference_type?: string}
+     * @return array {status, found, reference, amount, debit_account, credit_account, transaction_date, narration, message, request_payload, response}
+     */
+    public function queryTransaction(array $data): array
+    {
+        $reference = strtoupper(trim((string) ($data['reference'] ?? $data['transaction_reference'] ?? '')));
+        if ($reference === '' || !preg_match('/^[A-Z0-9._\-\/]{4,40}$/', $reference)) {
+            throw new Exception('A valid bank transaction reference is required.');
+        }
+        $referenceType = strtoupper(trim((string) ($data['reference_type'] ?? 'FT.REF')));
+
+        $payload = [
+            'header' => [
+                'messageID' => $this->uuid(),
+                'featureCode' => '101',
+                'featureName' => 'FinancialInquiries',
+                'serviceCode' => '1004',
+                'serviceName' => 'TransactionInfo',
+                'serviceSubCategory' => 'ACCOUNT',
+                'minorServiceVersion' => '1.0',
+                'channelCode' => '206',
+                'channelName' => 'ibank',
+                'routeCode' => '001',
+                'timeStamp' => date('YmdHis'),
+                'serviceMode' => 'sync',
+                'subscribeEvents' => '1',
+                'callBackURL' => '',
+            ],
+            'requestPayload' => [
+                'transactionInfo' => [
+                    'primaryData' => [
+                        'businessKey' => $reference,
+                        'businessKeyType' => $referenceType,
+                    ],
+                    'additionalDetails' => [
+                        'companyCode' => $this->companyCode,
+                    ],
+                ],
+            ],
+        ];
+
+        $path = defined('KCB_TRANSACTION_QUERY_PATH')
+            ? (string) KCB_TRANSACTION_QUERY_PATH
+            : '/v1/core/t24/querytransaction/1.0.0/api/transactioninfo';
+
+        $response = $this->requestJson($path, $payload);
+        $flat = $this->flattenResponse($response);
+        $statusCode = (string) ($flat['statusCode'] ?? $flat['status_code'] ?? '');
+        $amount = $flat['transactionAmount'] ?? $flat['amount'] ?? $flat['creditAmount'] ?? $flat['debitAmount'] ?? null;
+
+        return [
+            'status' => $statusCode === '0' ? 'success' : 'failed',
+            'found' => $statusCode === '0' && $amount !== null,
+            'reference' => $reference,
+            'amount' => $amount !== null ? (float) $amount : null,
+            'currency' => (string) ($flat['currency'] ?? $flat['transactionCurrency'] ?? 'KES'),
+            'debit_account' => (string) ($flat['debitAccountNumber'] ?? $flat['debitAccount'] ?? ''),
+            'credit_account' => (string) ($flat['creditAccountNumber'] ?? $flat['creditAccount'] ?? ''),
+            'transaction_date' => (string) ($flat['transactionDate'] ?? $flat['valueDate'] ?? $flat['bookingDate'] ?? ''),
+            'narration' => (string) ($flat['narration'] ?? $flat['paymentDetails'] ?? $flat['narrative'] ?? ''),
+            'message' => (string) ($flat['statusDescription'] ?? $flat['statusMessage'] ?? $flat['message'] ?? ''),
+            'request_payload' => $payload,
+            'response' => $response,
+        ];
+    }
+
+    /**
      * Validate KCB account (name check) before transfer.
      *
      * @param array $data {account_number: string, bank_code: string}
@@ -475,6 +594,63 @@ class KcbFundsTransferService
         };
         $walk($value);
         return $flat;
+    }
+
+    /** First list of transaction rows found anywhere in a statement envelope. */
+    private function findStatementRows(array $node): array
+    {
+        foreach (['transactions', 'statement', 'statementLines', 'statementDetails', 'transactionList', 'entries'] as $key) {
+            if (isset($node[$key]) && is_array($node[$key]) && array_is_list($node[$key])) {
+                return array_values(array_filter($node[$key], 'is_array'));
+            }
+        }
+        foreach ($node as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            if (array_is_list($item) && $item !== [] && is_array($item[0])) {
+                return array_values(array_filter($item, 'is_array'));
+            }
+            $rows = $this->findStatementRows($item);
+            if ($rows !== []) {
+                return $rows;
+            }
+        }
+        return [];
+    }
+
+    /** @return array{date:string,reference:string,narration:string,direction:string,amount:float,balance:?float} */
+    private function normalizeStatementLine(array $row): array
+    {
+        $credit = (float) ($row['creditAmount'] ?? $row['credit'] ?? 0);
+        $debit = (float) ($row['debitAmount'] ?? $row['debit'] ?? 0);
+        if ($credit <= 0 && $debit <= 0) {
+            $amount = (float) ($row['amount'] ?? $row['transactionAmount'] ?? 0);
+            $type = strtoupper((string) ($row['drCr'] ?? $row['debitCredit'] ?? $row['transactionType'] ?? $row['type'] ?? ''));
+            if (in_array($type, ['D', 'DR', 'DEBIT'], true) || $amount < 0) {
+                $debit = abs($amount);
+            } else {
+                $credit = abs($amount);
+            }
+        }
+        $balance = $row['runningBalance'] ?? $row['balance'] ?? $row['closingBalance'] ?? null;
+
+        return [
+            'date' => (string) ($row['transactionDate'] ?? $row['valueDate'] ?? $row['bookingDate'] ?? $row['date'] ?? ''),
+            'reference' => (string) ($row['transactionReference'] ?? $row['reference'] ?? $row['ftReference'] ?? $row['transactionId'] ?? ''),
+            'narration' => (string) ($row['narration'] ?? $row['description'] ?? $row['narrative'] ?? $row['transactionDetails'] ?? ''),
+            'direction' => $credit > 0 ? 'credit' : 'debit',
+            'amount' => round($credit > 0 ? $credit : $debit, 2),
+            'balance' => $balance !== null ? round((float) $balance, 2) : null,
+        ];
+    }
+
+    private function uuid(): string
+    {
+        $b = random_bytes(16);
+        $b[6] = chr((ord($b[6]) & 0x0f) | 0x40);
+        $b[8] = chr((ord($b[8]) & 0x3f) | 0x80);
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
     }
 
     private function jsonHeaders(string $token): array
