@@ -67,11 +67,15 @@ class KcbMpesaExpressService
             'orgShortCode' => (string) ($data['org_short_code'] ?? ''),
             'orgPassKey' => (string) ($data['org_pass_key'] ?? ''),
             'callbackUrl' => $callback,
-            'transactionDescription' => substr(trim((string) ($data['description'] ?? 'School fees')), 0, 30),
+            'transactionDescription' => substr(trim((string) ($data['description'] ?? 'School fees')), 0, 13),
         ];
 
-        // KCB's specification asks for the Bearer token and JSON body only.
-        $response = $this->client->requestJson($this->path, $payload);
+        // Swagger requires routeCode, operation and messageId on every STK push.
+        $response = $this->client->requestJson($this->path, $payload, [
+            'routeCode: ' . (defined('KCB_MPESA_ROUTE_CODE') ? (string) KCB_MPESA_ROUTE_CODE : '207'),
+            'operation: ' . (defined('KCB_MPESA_OPERATION') ? (string) KCB_MPESA_OPERATION : 'STKPush'),
+            'messageId: ' . $messageId,
+        ]);
 
         $header = is_array($response['header'] ?? null) ? $response['header'] : [];
         $body = is_array($response['response'] ?? null) ? $response['response'] : [];
