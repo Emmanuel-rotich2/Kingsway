@@ -819,6 +819,17 @@ jobs:
   payload:
     limit: 25
   interval: 60
+- name: kcb_statement_sync
+  kind: http
+  endpoint: /api/finance/kcb-statement-sync-worker
+  # KCB Account Statement for every KCB account (fees, transport): stores the
+  # lines, sends credits no notification delivered to unmatched payments, and
+  # leaves unrecorded debits open on the bank accounts page. Re-reads 3 days so
+  # late postings are caught; idempotent per bank reference.
+  secret_env: [KCB_RECONCILIATION_WORKER_SECRET, COMMUNICATION_WORKER_SECRET]
+  payload:
+    days: 3
+  interval: 3600
 - name: stk_sweep
   kind: http
   endpoint: /api/payments/stk-sweep-worker

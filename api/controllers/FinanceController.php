@@ -343,6 +343,25 @@ class FinanceController extends BaseController
         }
     }
 
+    /** POST /api/finance/kcb-statement-sync-worker — ticker job kcb_statement_sync (schedules.yaml). */
+    public function postKcbStatementSyncWorker($id = null, $data = [], $segments = [])
+    {
+        $expected = defined('KCB_RECONCILIATION_WORKER_SECRET') ? (string) KCB_RECONCILIATION_WORKER_SECRET : '';
+        $provided = $_SERVER['HTTP_X_KINGSWAY_WORKER_SECRET'] ?? '';
+        if ($expected === '' || !is_string($provided) || !hash_equals($expected, $provided)) {
+            return $this->forbidden('Invalid worker credential');
+        }
+        try {
+            return $this->success(
+                ($this->contract('App\API\Services\payments\KcbStatementReconciliationService', $this->db->getConnection()))->sync((int) ($data['days'] ?? 3)),
+                'KCB statement sync completed.'
+            );
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[FinanceController] KCB statement sync: ' . $e->getMessage());
+            return $this->serverError('KCB statement sync failed.');
+        }
+    }
+
     /**
      * POST /api/finance/fee-rollover-sync-worker
      * Ticker job fee_rollover_sync (schedules.yaml). Moves balances brought

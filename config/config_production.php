@@ -443,6 +443,8 @@ define('KCB_STK_TRANSPORT_ACCOUNT', $_ENV['KCB_STK_TRANSPORT_ACCOUNT'] ?? '');
 define('KCB_STK_UNIFORMS_ACCOUNT', $_ENV['KCB_STK_UNIFORMS_ACCOUNT'] ?? '');
 define('KCB_TRANSFER_STATUS_PATH', $_ENV['KCB_TRANSFER_STATUS_PATH'] ?? '/kcb/bi/ips/p2p/transfer/status/inquiry/1.0.0');
 define('KCB_ACCOUNT_BALANCE_PATH', $_ENV['KCB_ACCOUNT_BALANCE_PATH'] ?? '/accountservices/1.0.0/api/v1/balance');
+define('KCB_ACCOUNT_STATEMENT_PATH', $_ENV['KCB_ACCOUNT_STATEMENT_PATH'] ?? '/accountservices/1.0.0/api/v1/statement');
+define('KCB_TRANSACTION_QUERY_PATH', $_ENV['KCB_TRANSACTION_QUERY_PATH'] ?? '/v1/core/t24/querytransaction/1.0.0/api/transactioninfo');
 define('KCB_ACCOUNT_VALIDATE_PATH', $_ENV['KCB_ACCOUNT_VALIDATE_PATH'] ?? '/accountservices/1.0.0/api/v1/validate');
 define('KCB_STATUS_POLL_INITIAL_DELAY_SECONDS', max(60, (int) ($_ENV['KCB_STATUS_POLL_INITIAL_DELAY_SECONDS'] ?? 120)));
 define('KCB_STATUS_POLL_MAX_ATTEMPTS', max(1, (int) ($_ENV['KCB_STATUS_POLL_MAX_ATTEMPTS'] ?? 5)));

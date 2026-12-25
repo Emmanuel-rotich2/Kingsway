@@ -6,8 +6,12 @@ use App\API\Includes\BaseAPI;
 use PDO;
 use Exception;
 use function App\API\Includes\formatResponse;
+use App\API\Services\payments\KcbFundsTransferService;
+use App\API\Services\payments\KcbStatementReconciliationService;
 use App\API\Services\payments\ReferenceNormalizer;
 use App\API\Services\ReadReplicaService;
+use App\API\Services\NotificationService;
+use App\API\Services\AccountingPostingService;
 
 /**
  * AccountsManager
@@ -322,26 +326,833 @@ class AccountsManager extends BaseAPI
         // This endpoint is the read-only school bank-account view. Do not
         // join payment_collection_routes here: collection points and their
         // provider metadata belong to payment-integration configuration.
-        $stmt = $this->db->query("SELECT a.id, a.account_name, a.account_identifier,
-                a.normalized_account_identifier, a.bank_name, a.currency, a.status,
-                a.is_primary, a.created_at, a.updated_at, k.code AS account_kind,
-                c.account_code AS ledger_code,
-                GROUP_CONCAT(DISTINCT fp.code ORDER BY fp.code SEPARATOR ',') AS purposes
-            FROM " . ReadReplicaService::qualifiedRef("school_financial_accounts") . " a
-            JOIN financial_account_kinds k ON k.id = a.account_kind_id
-            LEFT JOIN " . ReadReplicaService::qualifiedRef("chart_of_accounts") . " c ON c.id = a.ledger_account_id
-            LEFT JOIN school_financial_account_purposes ap ON ap.financial_account_id = a.id
-            LEFT JOIN financial_account_purposes fp ON fp.id = ap.purpose_id
-            WHERE k.code = 'bank'
-            GROUP BY a.id
-            ORDER BY a.account_name");
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($rows as &$row) {
+        $stmt = $this->db->query(
+            "SELECT id, account_name, account_identifier, normalized_account_identifier,
+                    bank_name, currency, status, is_primary, created_at, updated_at,
+                    account_kind_id, ledger_account_id
+               FROM " . ReadReplicaService::qualifiedRef('school_financial_accounts') . "
+              ORDER BY account_name"
+        );
+        $rows = [];
+        $kcb = null;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $kindStmt = $this->db->prepare('SELECT code FROM financial_account_kinds WHERE id = ? LIMIT 1');
+            $kindStmt->execute([(int) $row['account_kind_id']]);
+            if ((string) $kindStmt->fetchColumn() !== 'bank') {
+                continue;
+            }
+            $row['account_kind'] = 'bank';
+            $row['ledger_code'] = $this->ledgerCodeForAccount($row);
             $row['account_number'] = $row['account_identifier'];
-            $row['balance'] = 0.0;
+            $row['expected_balance'] = $this->bookBalance((int) $row['id'], (string) $row['account_identifier']);
+            $row['available_balance'] = null;
+            $row['ledger_balance'] = null;
+            $row['balance'] = null;
+            $row['balance_difference'] = null;
+            $row['balance_mismatch'] = false;
+            $row['balance_source'] = 'unavailable';
+            $row['balance_message'] = '';
+            $row['balance_inquired_at'] = null;
+            if (!$this->isKcbAccount($row)) {
+                $row['balance_source'] = 'not_kcb';
+                $row['balance_message'] = 'Live balance inquiry is available for KCB accounts.';
+                $rows[] = $row;
+                continue;
+            }
+            try {
+                $kcb ??= new KcbFundsTransferService();
+                $inquiry = $kcb->getAccountBalance([
+                    'account_number' => (string) $row['account_identifier'],
+                    'currency' => (string) ($row['currency'] ?: 'KES'),
+                ]);
+                if (($inquiry['status'] ?? '') === 'success') {
+                    $row['available_balance'] = (float) $inquiry['available_balance'];
+                    $row['ledger_balance'] = (float) $inquiry['ledger_balance'];
+                    $row['balance'] = (float) $inquiry['available_balance'];
+                    $row['balance_source'] = 'kcb_live';
+                    $row['balance_inquired_at'] = date('c');
+                    $row['balance_message'] = (string) ($inquiry['message'] ?? '');
+                    $this->applyBalanceComparison($row);
+                } else {
+                    $row['balance_source'] = 'kcb_failed';
+                    $row['balance_message'] = (string) ($inquiry['message'] ?: 'KCB did not return a balance.');
+                }
+            } catch (\Throwable $e) {
+                $row['balance_source'] = 'kcb_failed';
+                $row['balance_message'] = $e->getMessage();
+            }
+            $rows[] = $row;
+        }
+        return formatResponse(true, ['bank_accounts' => $rows]);
+    }
+
+    /**
+     * Account statement for one school bank account over a selected period.
+     * Credits are confirmed receipts, still-unmatched KCB credits, and recorded
+     * unrecorded bank credits. Debits are completed payouts, payout charges,
+     * and recorded bank withdrawals or charges.
+     *
+     * @param array<string,mixed> $filters
+     */
+    public function bankAccountStatement(int $accountId, array $filters = [])
+    {
+        if ($accountId <= 0) {
+            return formatResponse(false, null, 'Bank account ID required');
+        }
+        $accountStmt = $this->db->prepare(
+            "SELECT id, account_name, account_identifier, bank_name, currency, status, account_kind_id
+               FROM " . ReadReplicaService::qualifiedRef('school_financial_accounts') . "
+              WHERE id = ?
+              LIMIT 1"
+        );
+        $accountStmt->execute([$accountId]);
+        $account = $accountStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$account) {
+            return formatResponse(false, null, 'Bank account not found');
+        }
+        $kindStmt = $this->db->prepare('SELECT code FROM financial_account_kinds WHERE id = ? LIMIT 1');
+        $kindStmt->execute([(int) $account['account_kind_id']]);
+        if ((string) $kindStmt->fetchColumn() !== 'bank') {
+            return formatResponse(false, null, 'Bank account not found');
+        }
+
+        $from = $this->statementDate($filters['from'] ?? $filters['date_from'] ?? '', date('Y-m-01'));
+        $to = $this->statementDate($filters['to'] ?? $filters['date_to'] ?? '', date('Y-m-d'));
+        if ($from > $to) {
+            [$from, $to] = [$to, $from];
+        }
+        $fromStart = $from . ' 00:00:00';
+        $toEnd = $to . ' 23:59:59';
+
+        $movements = array_merge(
+            $this->statementCredits($accountId, (string) $account['account_identifier'], null, $toEnd),
+            $this->statementDebits($accountId, null, $toEnd),
+            $this->statementManualMovements($accountId, null, $toEnd)
+        );
+        usort($movements, static function (array $a, array $b): int {
+            return [$a['occurred_at'], $a['sort_id']] <=> [$b['occurred_at'], $b['sort_id']];
+        });
+
+        $opening = 0.0;
+        $period = [];
+        foreach ($movements as $row) {
+            $signed = $row['direction'] === 'credit' ? (float) $row['amount'] : -1 * (float) $row['amount'];
+            if ($row['occurred_at'] < $fromStart) {
+                $opening += $signed;
+                continue;
+            }
+            $period[] = $row;
+        }
+
+        $running = $opening;
+        $credits = 0.0;
+        $debits = 0.0;
+        foreach ($period as &$row) {
+            if ($row['direction'] === 'credit') {
+                $credits += (float) $row['amount'];
+                $running += (float) $row['amount'];
+            } else {
+                $debits += (float) $row['amount'];
+                $running -= (float) $row['amount'];
+            }
+            $row['running_balance'] = round($running, 2);
         }
         unset($row);
-        return formatResponse(true, ['bank_accounts' => $rows]);
+
+        $expected = $this->bookBalance($accountId, (string) $account['account_identifier']);
+        $live = [
+            'available_balance' => null,
+            'ledger_balance' => null,
+            'expected_balance' => $expected,
+            'balance_difference' => null,
+            'balance_mismatch' => false,
+            'balance_source' => $this->isKcbAccount($account) ? 'unavailable' : 'not_kcb',
+            'balance_message' => $this->isKcbAccount($account) ? '' : 'Live balance inquiry is available for KCB accounts.',
+            'balance_inquired_at' => null,
+        ];
+        if ($this->isKcbAccount($account)) {
+            try {
+                $inquiry = (new KcbFundsTransferService())->getAccountBalance([
+                    'account_number' => (string) $account['account_identifier'],
+                    'currency' => (string) ($account['currency'] ?: 'KES'),
+                ]);
+                if (($inquiry['status'] ?? '') === 'success') {
+                    $live['available_balance'] = (float) $inquiry['available_balance'];
+                    $live['ledger_balance'] = (float) $inquiry['ledger_balance'];
+                    $live['balance_source'] = 'kcb_live';
+                    $live['balance_inquired_at'] = date('c');
+                    $live['balance_message'] = (string) ($inquiry['message'] ?? '');
+                    $comparison = [
+                        'id' => $accountId,
+                        'account_name' => $account['account_name'],
+                        'account_identifier' => $account['account_identifier'],
+                        'expected_balance' => $expected,
+                        'available_balance' => $live['available_balance'],
+                        'balance_source' => 'kcb_live',
+                    ];
+                    $this->applyBalanceComparison($comparison);
+                    $live['balance_difference'] = $comparison['balance_difference'];
+                    $live['balance_mismatch'] = $comparison['balance_mismatch'];
+                } else {
+                    $live['balance_source'] = 'kcb_failed';
+                    $live['balance_message'] = (string) ($inquiry['message'] ?: 'KCB did not return a balance.');
+                }
+            } catch (\Throwable $e) {
+                $live['balance_source'] = 'kcb_failed';
+                $live['balance_message'] = $e->getMessage();
+            }
+        }
+
+        return formatResponse(true, [
+            'account' => [
+                'id' => (int) $account['id'],
+                'account_name' => $account['account_name'],
+                'account_number' => $account['account_identifier'],
+                'bank_name' => $account['bank_name'],
+                'currency' => $account['currency'] ?: 'KES',
+                'status' => $account['status'],
+            ],
+            'period' => ['from' => $from, 'to' => $to],
+            'live_balance' => $live,
+            'expected_balance' => $expected,
+            'opening_balance' => round($opening, 2),
+            'credits' => round($credits, 2),
+            'debits' => round($debits, 2),
+            'closing_balance' => round($running, 2),
+            'lines' => $period,
+            'kcb_statement' => $this->kcbStatement($account, $from, $to),
+        ]);
+    }
+
+    /**
+     * KCB's own statement for the period, each bank line marked as found or
+     * missing in the school's records so differences can be traced.
+     *
+     * @param array<string,mixed> $account
+     * @return array<string,mixed>
+     */
+    private function kcbStatement(array $account, string $from, string $to): array
+    {
+        if (!$this->isKcbAccount($account)) {
+            return [
+                'source' => 'not_kcb',
+                'message' => 'The KCB statement is available for KCB accounts.',
+                'lines' => [],
+                'credits' => 0.0,
+                'debits' => 0.0,
+                'not_in_school_records' => 0,
+                'closing_bank_balance' => null,
+            ];
+        }
+        return (new KcbStatementReconciliationService($this->db))->classify($account, $from, $to);
+    }
+
+    /**
+     * Send a KCB statement credit the school has no record of to the
+     * unmatched-payments queue. The line is re-read from KCB so only a real
+     * bank credit, with KCB's amount, can be held.
+     *
+     * @return array<string,mixed>
+     */
+    public function holdKcbStatementCredit(int $accountId, string $reference, string $date): array
+    {
+        $account = $this->bankAccountRow($accountId);
+        if ($account === null || !$this->isKcbAccount($account)) {
+            return formatResponse(false, null, 'KCB bank account not found');
+        }
+        $reference = strtoupper(trim($reference));
+        $day = $this->statementDate($date, '');
+        if ($reference === '' || $day === '') {
+            return formatResponse(false, null, 'Bank reference and date are required');
+        }
+        $service = new KcbStatementReconciliationService($this->db);
+        $statement = $service->classify($account, $day, $day);
+        if ($statement['source'] !== 'kcb_live') {
+            return formatResponse(false, null, $statement['message'] ?: 'KCB statement unavailable');
+        }
+        foreach ($statement['lines'] as $line) {
+            if (strtoupper((string) $line['reference']) !== $reference) {
+                continue;
+            }
+            if ($line['in_school_records']) {
+                return formatResponse(false, null, 'This bank line is already in the school records');
+            }
+            try {
+                $held = $service->holdCredit($account, $line);
+            } catch (\Throwable $e) {
+                return formatResponse(false, null, $e->getMessage());
+            }
+            return formatResponse(true, $held, 'Sent to unmatched payments for allocation to a learner');
+        }
+        return formatResponse(false, null, 'KCB has no credit with that reference on that date');
+    }
+
+    /**
+     * Monthly reconciliation sign-offs of one bank account, newest first.
+     *
+     * @return array<string,mixed>
+     */
+    public function listReconciliationSignoffs(int $accountId): array
+    {
+        $stmt = $this->db->prepare(
+            'SELECT id, period_month, period_end, bank_closing_balance, bank_balance_source, book_closing_balance,
+                    statement_lines, notes, signed_by, signed_at
+               FROM bank_reconciliation_signoffs
+              WHERE financial_account_id = ?
+              ORDER BY period_month DESC
+              LIMIT 36'
+        );
+        $stmt->execute([$accountId]);
+        return formatResponse(true, ['signoffs' => $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []]);
+    }
+
+    /**
+     * Sign off a finished month for one bank account. It closes only when
+     * the bank's closing balance equals the school's book balance and, for a
+     * KCB account, every line on KCB's statement is in the school records.
+     *
+     * @param array<string,mixed> $data {month: YYYY-MM, bank_closing_balance?: number, notes?: string}
+     * @return array<string,mixed>
+     */
+    public function signOffReconciliation(int $accountId, array $data, int $userId): array
+    {
+        $account = $this->bankAccountRow($accountId);
+        if ($account === null) {
+            return formatResponse(false, null, 'Bank account not found');
+        }
+        $month = trim((string) ($data['month'] ?? ''));
+        if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+            return formatResponse(false, null, 'Month must be YYYY-MM');
+        }
+        $from = $month . '-01';
+        $to = date('Y-m-t', strtotime($from));
+        if ($to >= date('Y-m-d')) {
+            return formatResponse(false, null, 'A month can be signed off once it has ended');
+        }
+        $notes = substr(trim((string) ($data['notes'] ?? '')), 0, 500);
+
+        $book = $this->bookBalanceAt($accountId, (string) $account['account_identifier'], $to . ' 23:59:59');
+        $bank = null;
+        $source = 'entered';
+        $lines = 0;
+        if ($this->isKcbAccount($account)) {
+            $statement = (new KcbStatementReconciliationService($this->db))->classify($account, $from, $to);
+            if ($statement['source'] === 'kcb_live') {
+                if ($statement['not_in_school_records'] > 0) {
+                    return formatResponse(false, null, $statement['not_in_school_records'] . ' line(s) on the KCB statement are not in the school records. Record them before signing off.');
+                }
+                $lines = count($statement['lines']);
+                if ($statement['closing_bank_balance'] !== null) {
+                    $bank = (float) $statement['closing_bank_balance'];
+                    $source = 'kcb_statement';
+                }
+            }
+        }
+        if ($bank === null) {
+            $entered = $data['bank_closing_balance'] ?? null;
+            if ($entered === null || $entered === '' || !is_numeric($entered)) {
+                return formatResponse(false, null, 'Enter the closing balance shown on the bank statement for ' . $to);
+            }
+            if ($notes === '') {
+                return formatResponse(false, null, 'Say which statement the closing balance was taken from');
+            }
+            $bank = (float) $entered;
+        }
+
+        $difference = round($bank - $book, 2);
+        if (abs($difference) >= 0.01) {
+            return formatResponse(false, [
+                'bank_closing_balance' => round($bank, 2),
+                'book_closing_balance' => $book,
+                'difference' => $difference,
+            ], 'The bank balance differs from the books by KES ' . number_format($difference, 2) . '. Record the difference before signing off.');
+        }
+
+        try {
+            $this->db->prepare(
+                'INSERT INTO bank_reconciliation_signoffs
+                    (financial_account_id, period_month, period_end, bank_closing_balance, bank_balance_source,
+                     book_closing_balance, statement_lines, notes, signed_by)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([$accountId, $month, $to, round($bank, 2), $source, $book, $lines, $notes !== '' ? $notes : null, $userId]);
+        } catch (\PDOException $e) {
+            if ((int) ($e->errorInfo[1] ?? 0) === 1062) {
+                return formatResponse(false, null, $month . ' is already signed off for this account');
+            }
+            throw $e;
+        }
+        return formatResponse(true, [
+            'month' => $month,
+            'period_end' => $to,
+            'bank_closing_balance' => round($bank, 2),
+            'bank_balance_source' => $source,
+            'book_closing_balance' => $book,
+        ], 'Reconciliation for ' . $month . ' signed off');
+    }
+
+    /** School book balance of a bank account at the end of a given moment. */
+    private function bookBalanceAt(int $accountId, string $accountIdentifier, string $toEnd): float
+    {
+        $total = 0.0;
+        foreach (array_merge(
+            $this->statementCredits($accountId, $accountIdentifier, null, $toEnd),
+            $this->statementDebits($accountId, null, $toEnd),
+            $this->statementManualMovements($accountId, null, $toEnd)
+        ) as $row) {
+            $total += $row['direction'] === 'credit' ? (float) $row['amount'] : -1 * (float) $row['amount'];
+        }
+        return round($total, 2);
+    }
+
+    /**
+     * Look up one bank reference with the KCB Transaction Query API and say
+     * whether it touched this account and whether the school has recorded it.
+     *
+     * @return array<string,mixed>
+     */
+    public function queryBankTransaction(int $accountId, string $reference): array
+    {
+        $account = $this->bankAccountRow($accountId);
+        if ($account === null) {
+            return formatResponse(false, null, 'Bank account not found');
+        }
+        if (!$this->isKcbAccount($account)) {
+            return formatResponse(false, null, 'Transaction query is available for KCB accounts');
+        }
+        $reference = strtoupper(trim($reference));
+        if ($reference === '') {
+            return formatResponse(false, null, 'Enter the bank transaction reference');
+        }
+
+        try {
+            $query = (new KcbFundsTransferService())->queryTransaction(['reference' => $reference]);
+        } catch (\Throwable $e) {
+            return formatResponse(false, null, $e->getMessage());
+        }
+
+        $accountNumber = (string) $account['account_identifier'];
+        $direction = null;
+        if ($query['credit_account'] === $accountNumber) {
+            $direction = 'credit';
+        } elseif ($query['debit_account'] === $accountNumber) {
+            $direction = 'debit';
+        }
+
+        $recordedAs = (new KcbStatementReconciliationService($this->db))->recordedAs([$reference])[$reference] ?? null;
+
+        return formatResponse(true, [
+            'reference' => $reference,
+            'found' => (bool) $query['found'],
+            'amount' => $query['amount'],
+            'currency' => $query['currency'],
+            'transaction_date' => $query['transaction_date'],
+            'narration' => $query['narration'],
+            'debit_account' => $query['debit_account'],
+            'credit_account' => $query['credit_account'],
+            'touches_this_account' => $direction !== null,
+            'direction' => $direction,
+            'in_school_records' => $recordedAs !== null,
+            'recorded_as' => $recordedAs,
+            'message' => $query['message'],
+        ]);
+    }
+
+    /**
+     * Record a bank withdrawal, bank charge, or unrecorded bank credit that
+     * happened outside the school's own payout and collection flows.
+     *
+     * @param array<string,mixed> $data
+     */
+    public function recordBankAccountMovement(int $accountId, array $data, int $actorUserId): array
+    {
+        $account = $this->bankAccountRow($accountId);
+        if ($account === null) {
+            return formatResponse(false, null, 'Bank account not found');
+        }
+
+        $type = strtolower(trim((string) ($data['movement_type'] ?? 'withdrawal')));
+        if (!in_array($type, ['withdrawal', 'charge', 'unrecorded_credit'], true)) {
+            return formatResponse(false, null, 'Movement type must be withdrawal, charge, or unrecorded credit');
+        }
+        $amount = $data['amount'] ?? null;
+        if ($amount === null || !is_numeric($amount) || (float) $amount <= 0) {
+            return formatResponse(false, null, 'A withdrawal amount greater than zero is required');
+        }
+        $amount = round((float) $amount, 2);
+        $channel = strtolower(trim((string) ($data['channel'] ?? '')));
+        $allowedChannels = ['atm', 'branch', 'agent', 'internet_banking', 'other'];
+        if ($type === 'withdrawal' && !in_array($channel, $allowedChannels, true)) {
+            return formatResponse(false, null, 'Select where the withdrawal was done: ATM, branch, agent, internet banking, or other');
+        }
+        if ($channel === '') {
+            $channel = 'other';
+        }
+        if (!in_array($channel, $allowedChannels, true)) {
+            return formatResponse(false, null, 'Unknown bank channel');
+        }
+        $narration = trim((string) ($data['narration'] ?? $data['description'] ?? ''));
+        if ($narration === '') {
+            return formatResponse(false, null, 'Describe where the money went or where the difference came from');
+        }
+        $date = trim((string) ($data['transaction_date'] ?? $data['date'] ?? ''));
+        if ($date === '') {
+            $date = date('Y-m-d H:i:s');
+        } elseif (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            $date .= ' 12:00:00';
+        } elseif (!preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $date)) {
+            return formatResponse(false, null, 'Transaction date must be YYYY-MM-DD');
+        }
+
+        $marker = [
+            'withdrawal' => 'bank_withdrawal',
+            'charge' => 'bank_charge',
+            'unrecorded_credit' => 'bank_unrecorded_credit',
+        ][$type];
+        $reference = trim((string) ($data['reference'] ?? $data['transaction_ref'] ?? ''));
+        if ($reference === '') {
+            $reference = strtoupper(substr($marker, 5, 2)) . $accountId . date('ymdHis') . random_int(10, 99);
+        }
+        if (strlen($reference) > 100) {
+            return formatResponse(false, null, 'Reference must be 100 characters or fewer');
+        }
+
+        try {
+            $dup = $this->db->prepare('SELECT id FROM bank_transactions WHERE transaction_ref = ? LIMIT 1');
+            $dup->execute([$reference]);
+            if ($dup->fetchColumn()) {
+                return formatResponse(false, null, 'That bank reference is already recorded');
+            }
+
+            $stmt = $this->db->prepare(
+                'INSERT INTO bank_transactions
+                    (transaction_ref, amount, transaction_date, bank_name, account_number, financial_account_id,
+                     narration, bank_reference, normalized_reference, source_type, deposit_channel, status,
+                     matching_status, reconciled, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "manual_entry", ?, "recorded", "matched", 1, NOW())'
+            );
+            $stmt->execute([
+                $reference,
+                $amount,
+                $date,
+                $account['bank_name'],
+                $account['account_identifier'],
+                $accountId,
+                $narration,
+                $reference,
+                $marker,
+                $channel,
+            ]);
+            $id = (int) $this->db->lastInsertId();
+            $journal = $this->postBankMovementJournal($type, $id, $account, $amount, $actorUserId, $narration);
+            $expected = $this->bookBalance($accountId, (string) $account['account_identifier']);
+
+            return formatResponse(true, [
+                'id' => $id,
+                'transaction_ref' => $reference,
+                'movement_type' => $type,
+                'amount' => $amount,
+                'expected_balance' => $expected,
+                'journal' => $journal,
+            ], 'Bank movement recorded');
+        } catch (Exception $e) {
+            return $this->handleException($e);
+        }
+    }
+
+    /** @param array<string,mixed> $account */
+    private function isKcbAccount(array $account): bool
+    {
+        return stripos((string) ($account['bank_name'] ?? ''), 'kcb') !== false;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function bankAccountRow(int $accountId): ?array
+    {
+        if ($accountId <= 0) {
+            return null;
+        }
+        $stmt = $this->db->prepare(
+            "SELECT id, account_name, account_identifier, bank_name, currency, status, account_kind_id, ledger_account_id
+               FROM " . ReadReplicaService::qualifiedRef('school_financial_accounts') . "
+              WHERE id = ?
+              LIMIT 1"
+        );
+        $stmt->execute([$accountId]);
+        $account = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$account) {
+            return null;
+        }
+        $kindStmt = $this->db->prepare('SELECT code FROM financial_account_kinds WHERE id = ? LIMIT 1');
+        $kindStmt->execute([(int) $account['account_kind_id']]);
+        if ((string) $kindStmt->fetchColumn() !== 'bank') {
+            return null;
+        }
+        $account['ledger_code'] = $this->ledgerCodeForAccount($account);
+        return $account;
+    }
+
+    /** @param array<string,mixed> $account */
+    private function ledgerCodeForAccount(array $account): ?string
+    {
+        $ledgerId = (int) ($account['ledger_account_id'] ?? 0);
+        if ($ledgerId <= 0) {
+            return null;
+        }
+        $stmt = $this->db->prepare(
+            'SELECT account_code FROM ' . ReadReplicaService::qualifiedRef('chart_of_accounts') . ' WHERE id = ? LIMIT 1'
+        );
+        $stmt->execute([$ledgerId]);
+        $code = $stmt->fetchColumn();
+        return $code !== false ? (string) $code : null;
+    }
+
+    private function bookBalance(int $accountId, string $accountIdentifier): float
+    {
+        $toEnd = date('Y-m-d') . ' 23:59:59';
+        $movements = array_merge(
+            $this->statementCredits($accountId, $accountIdentifier, null, $toEnd),
+            $this->statementDebits($accountId, null, $toEnd),
+            $this->statementManualMovements($accountId, null, $toEnd)
+        );
+        $balance = 0.0;
+        foreach ($movements as $row) {
+            $balance += ($row['direction'] ?? '') === 'credit' ? (float) $row['amount'] : -1 * (float) $row['amount'];
+        }
+        return round($balance, 2);
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function statementManualMovements(int $accountId, ?string $fromStart, string $toEnd): array
+    {
+        $sql = "SELECT id, transaction_ref, amount, transaction_date, narration, deposit_channel, normalized_reference
+                  FROM bank_transactions
+                 WHERE financial_account_id = ?
+                   AND source_type = 'manual_entry'
+                   AND status = 'recorded'
+                   AND normalized_reference IN ('bank_withdrawal', 'bank_charge', 'bank_unrecorded_credit')
+                   AND transaction_date <= ?";
+        $params = [$accountId, $toEnd];
+        if ($fromStart !== null) {
+            $sql .= ' AND transaction_date >= ?';
+            $params[] = $fromStart;
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $lines = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $marker = (string) $row['normalized_reference'];
+            $isCredit = $marker === 'bank_unrecorded_credit';
+            $channel = str_replace('_', ' ', (string) ($row['deposit_channel'] ?: 'bank'));
+            $label = $marker === 'bank_charge'
+                ? 'Bank charge'
+                : ($isCredit ? 'Unrecorded bank credit' : 'Bank withdrawal');
+            $lines[] = [
+                'sort_id' => 'm' . $row['id'],
+                'occurred_at' => (string) $row['transaction_date'],
+                'direction' => $isCredit ? 'credit' : 'debit',
+                'amount' => (float) $row['amount'],
+                'reference' => (string) ($row['transaction_ref'] ?: ''),
+                'description' => $label . ' via ' . $channel . (!empty($row['narration']) ? ': ' . $row['narration'] : ''),
+                'source' => $marker,
+            ];
+        }
+        return $lines;
+    }
+
+    /** @param array<string,mixed> $row */
+    private function applyBalanceComparison(array &$row): void
+    {
+        $expected = round((float) ($row['expected_balance'] ?? 0), 2);
+        $live = round((float) ($row['available_balance'] ?? 0), 2);
+        $difference = round($expected - $live, 2);
+        $row['expected_balance'] = $expected;
+        $row['balance_difference'] = $difference;
+        $row['balance_mismatch'] = abs($difference) >= 0.01;
+        if ($row['balance_mismatch']) {
+            $this->notifySchoolAdminOfMismatch($row);
+        }
+    }
+
+    /** @param array<string,mixed> $row */
+    private function notifySchoolAdminOfMismatch(array $row): void
+    {
+        $accountName = (string) ($row['account_name'] ?? 'bank account');
+        $accountNumber = (string) ($row['account_identifier'] ?? '');
+        $expected = number_format((float) $row['expected_balance'], 2);
+        $live = number_format((float) $row['available_balance'], 2);
+        $difference = (float) $row['balance_difference'];
+        $direction = $difference > 0
+            ? 'The books are higher than KCB, so a withdrawal or charge may not have been recorded.'
+            : 'KCB is higher than the books, so a credit may not have been recorded.';
+        try {
+            (new NotificationService($this->db))->push(
+                'role:4',
+                'bank_balance_mismatch',
+                'KCB balance mismatch on ' . $accountName,
+                $accountName . ' (' . $accountNumber . '): live KCB balance KES ' . $live
+                    . ', expected book balance KES ' . $expected
+                    . ', difference KES ' . number_format(abs($difference), 2) . '. '
+                    . $direction . ' Record where the difference is on Bank Accounts.',
+                'high',
+                [
+                    'dedup_minutes' => 120,
+                    'action_url' => 'home.php?route=bank_accounts',
+                    'reference_type' => 'school_financial_account',
+                    'reference_id' => (int) ($row['id'] ?? 0),
+                ]
+            );
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[AccountsManager] balance mismatch notification failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $account
+     * @return array<string,mixed>
+     */
+    private function postBankMovementJournal(string $type, int $sourceId, array $account, float $amount, int $actorUserId, string $narration): array
+    {
+        $bankLedger = (string) ($account['ledger_code'] ?? '');
+        if ($bankLedger === '') {
+            return ['status' => 'skipped', 'reason' => 'no_ledger'];
+        }
+        $cashLedger = '110090';
+        $clearingLedger = '110100';
+        $chargeLedger = '520001';
+        $amountText = number_format($amount, 2, '.', '');
+        try {
+            $journals = new AccountingPostingService($this->db);
+            if ($type === 'unrecorded_credit') {
+                return $journals->post('bank_transaction', $sourceId, 'bank_unrecorded_credit', $narration, [
+                    ['account_code' => $bankLedger, 'debit' => $amountText, 'description' => 'Unrecorded credit into ' . $account['account_name']],
+                    ['account_code' => $clearingLedger, 'credit' => $amountText, 'description' => 'Unrecorded bank credit pending classification'],
+                ], $actorUserId);
+            }
+            if ($type === 'charge') {
+                return $journals->post('bank_transaction', $sourceId, 'bank_charge', $narration, [
+                    ['account_code' => $chargeLedger, 'debit' => $amountText, 'description' => 'Bank charge'],
+                    ['account_code' => $bankLedger, 'credit' => $amountText, 'description' => 'Charge from ' . $account['account_name']],
+                ], $actorUserId);
+            }
+            return $journals->post('bank_transaction', $sourceId, 'bank_withdrawal', $narration, [
+                ['account_code' => $cashLedger, 'debit' => $amountText, 'description' => 'Cash withdrawn from ' . $account['account_name']],
+                ['account_code' => $bankLedger, 'credit' => $amountText, 'description' => 'Withdrawal from ' . $account['account_name']],
+            ], $actorUserId);
+        } catch (\Throwable $e) {
+            \App\API\Services\Logger::legacyError('[AccountsManager] bank movement journal failed: ' . $e->getMessage());
+            return ['status' => 'failed', 'reason' => $e->getMessage()];
+        }
+    }
+
+    private function statementDate(string $value, string $fallback): string
+    {
+        $value = trim($value);
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+            return $value;
+        }
+        return $fallback;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function statementCredits(int $accountId, string $accountIdentifier, ?string $fromStart, string $toEnd): array
+    {
+        $payments = ReadReplicaService::qualifiedRef('payments');
+        $sql = "SELECT id, receipt_no, reference, amount, payment_date, payment_purpose, method, status
+                  FROM {$payments}
+                 WHERE financial_account_id = ? AND status = 'confirmed' AND payment_date <= ?";
+        $params = [$accountId, $toEnd];
+        if ($fromStart !== null) {
+            $sql .= ' AND payment_date >= ?';
+            $params[] = $fromStart;
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $lines = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $lines[] = [
+                'sort_id' => 'p' . $row['id'],
+                'occurred_at' => (string) $row['payment_date'],
+                'direction' => 'credit',
+                'amount' => (float) $row['amount'],
+                'reference' => (string) ($row['receipt_no'] ?: $row['reference'] ?: ''),
+                'description' => ucfirst((string) $row['payment_purpose']) . ' receipt ' . (string) ($row['reference'] ?: $row['receipt_no'] ?: ''),
+                'source' => 'payment',
+            ];
+        }
+
+        $unmatched = ReadReplicaService::qualifiedRef('payment_unmatched_cases');
+        $uSql = "SELECT id, provider_transaction_id, reference_value, amount, created_at, purpose_candidate, reason
+                   FROM {$unmatched}
+                  WHERE account_identifier = ? AND status = 'unmatched' AND created_at <= ?";
+        $uParams = [$accountIdentifier, $toEnd];
+        if ($fromStart !== null) {
+            $uSql .= ' AND created_at >= ?';
+            $uParams[] = $fromStart;
+        }
+        $uStmt = $this->db->prepare($uSql);
+        $uStmt->execute($uParams);
+        foreach ($uStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $lines[] = [
+                'sort_id' => 'u' . $row['id'],
+                'occurred_at' => (string) $row['created_at'],
+                'direction' => 'credit',
+                'amount' => (float) $row['amount'],
+                'reference' => (string) ($row['provider_transaction_id'] ?: $row['reference_value'] ?: ''),
+                'description' => 'Unmatched credit ' . (string) ($row['reference_value'] ?: '') . ' — ' . (string) $row['reason'],
+                'source' => 'unmatched',
+            ];
+        }
+        return $lines;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function statementDebits(int $accountId, ?string $fromStart, string $toEnd): array
+    {
+        $sql = "SELECT id, disbursement_type, payment_purpose, recipient_name, amount, bank_charges,
+                       transaction_ref, completed_at, created_at
+                  FROM disbursement_transactions
+                 WHERE source_financial_account_id = ? AND status = 'completed'
+                   AND COALESCE(completed_at, created_at) <= ?";
+        $params = [$accountId, $toEnd];
+        if ($fromStart !== null) {
+            $sql .= ' AND COALESCE(completed_at, created_at) >= ?';
+            $params[] = $fromStart;
+        }
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
+        $lines = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $row) {
+            $when = (string) ($row['completed_at'] ?: $row['created_at']);
+            $purpose = (string) ($row['payment_purpose'] ?: $row['disbursement_type']);
+            $lines[] = [
+                'sort_id' => 'd' . $row['id'],
+                'occurred_at' => $when,
+                'direction' => 'debit',
+                'amount' => (float) $row['amount'],
+                'reference' => (string) ($row['transaction_ref'] ?: ''),
+                'description' => ucfirst($purpose) . ' payout' . (!empty($row['recipient_name']) ? ' to ' . $row['recipient_name'] : ''),
+                'source' => 'disbursement',
+            ];
+            $charges = (float) ($row['bank_charges'] ?? 0);
+            if ($charges > 0) {
+                $lines[] = [
+                    'sort_id' => 'c' . $row['id'],
+                    'occurred_at' => $when,
+                    'direction' => 'debit',
+                    'amount' => $charges,
+                    'reference' => (string) ($row['transaction_ref'] ?: ''),
+                    'description' => 'Bank charges on ' . $purpose . ' payout',
+                    'source' => 'bank_charges',
+                ];
+            }
+        }
+        return $lines;
     }
 
     /**

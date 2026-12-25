@@ -171,6 +171,7 @@ class AuthMiddleware
             'ministry/process-scheduled',
             // Protected by KCB_RECONCILIATION_WORKER_SECRET rather than staff JWT.
             'finance/kcb-reconciliation-worker',
+            'finance/kcb-statement-sync-worker',
             'finance/extra-charge-obligations-worker',
             'finance/fee-rollover-sync-worker',
             // Protected by PAYMENT_SWEEP_WORKER_SECRET rather than staff JWT.

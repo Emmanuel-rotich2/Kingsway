@@ -93,6 +93,7 @@ class CsrfMiddleware
             // Internal scheduler callback authenticates with ATTENDANCE_WORKER_SECRET.
             'attendance/process-register-reminders',
             'finance/kcb-reconciliation-worker',
+            'finance/kcb-statement-sync-worker',
             'finance/extra-charge-obligations-worker',
             'finance/fee-rollover-sync-worker',
             // Internal cron callback authenticates with PAYMENT_SWEEP_WORKER_SECRET.
