@@ -215,10 +215,6 @@ class PaymentsController extends BaseController
     }
 
     /**
-     * POST /api/payments/kcb-validation
-     * FIX: Pass actual request headers for webhook signature validation
-     */
-    /**
      * KCB IPN responses must reach the provider as the bare payload it expects.
      * KCB reads statusCode/transactionID at the TOP level of the response body,
      * so wrapping it in the application's {success,status,data,...} envelope
@@ -242,7 +238,8 @@ class PaymentsController extends BaseController
         return ['ipn_raw' => true] + $payload;
     }
 
-    public function postKcbValidation($id = null, $data = [], $segments = [])
+    /** POST /api/ipn/1.0.0/validation */
+    public function postKcbIpnValidation($id = null, $data = [], $segments = [])
     {
         $headers = function_exists('getallheaders') ? getallheaders() : [];
         // KCB signs the exact bytes it posted. Re-encoding the parsed array
@@ -266,39 +263,22 @@ class PaymentsController extends BaseController
         return $this->handleResponse($result);
     }
 
-    /**
-     * POST /api/payments/kcb-notification
-     * FIX: Pass actual request headers for webhook signature validation
-     */
-    public function postKcbNotification($id = null, $data = [], $segments = [])
+    /** POST /api/ipn/1.0.0/account-notification */
+    public function postKcbIpnAccountNotification($id = null, $data = [], $segments = [])
     {
         $headers = function_exists('getallheaders') ? getallheaders() : [];
         $headers['__raw_body'] = (string) (file_get_contents('php://input') ?: json_encode($data));
-        $result = $this->api->processKcbNotification($data, $headers);
+        $result = $this->api->processKcbNotification($data, $headers, 'account');
         return $this->ipnResponse($result);
     }
 
-    /** POST /api/payments/kcb-account-notification */
-    public function postKcbAccountNotification($id = null, $data = [], $segments = [])
-    {
-        return $this->postKcbNotification($id, $data, $segments);
-    }
-
-    /** POST /api/payments/kcb-till-notification */
-    public function postKcbTillNotification($id = null, $data = [], $segments = [])
-    {
-        return $this->postKcbNotification($id, $data, $segments);
-    }
-
-    /**
-     * POST /api/payments/bank-webhook
-     * FIX: Pass actual request headers for webhook signature validation
-     */
-    public function postBankWebhook($id = null, $data = [], $segments = [])
+    /** POST /api/ipn/1.0.0/till-notification */
+    public function postKcbIpnTillNotification($id = null, $data = [], $segments = [])
     {
         $headers = function_exists('getallheaders') ? getallheaders() : [];
-        $result = $this->api->processBankWebhook($data, $headers);
-        return $this->handleResponse($result);
+        $headers['__raw_body'] = (string) (file_get_contents('php://input') ?: json_encode($data));
+        $result = $this->api->processKcbNotification($data, $headers, 'till');
+        return $this->ipnResponse($result);
     }
 
     /**

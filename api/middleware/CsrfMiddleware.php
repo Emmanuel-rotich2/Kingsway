@@ -44,11 +44,7 @@ class CsrfMiddleware
         'payments/kcb-mpesa-express-callback',
         'payments/payhero-callback',
         'payments/mpesa-result',
-        'payments/kcb-validation',
         'payments/kcb-transfer-callback',
-        'payments/kcb-notification',
-        'payments/kcb-account-notification',
-        'payments/kcb-till-notification',
         // KCB Buni canonical IPN paths — provider-signed callbacks, never
         // browser-driven, so CSRF does not apply. Matched as a substring of
         // REQUEST_URI, so the literal path form is required. The router remaps
@@ -56,7 +52,6 @@ class CsrfMiddleware
         'ipn/1.0.0/validation',
         'ipn/1.0.0/till-notification',
         'ipn/1.0.0/account-notification',
-        'payments/bank-webhook',
         'download/public',
         'download/print',
         'download/generated',
@@ -98,6 +93,7 @@ class CsrfMiddleware
             // Internal scheduler callback authenticates with ATTENDANCE_WORKER_SECRET.
             'attendance/process-register-reminders',
             'finance/kcb-reconciliation-worker',
+            'finance/kcb-statement-sync-worker',
             'finance/extra-charge-obligations-worker',
             'finance/fee-rollover-sync-worker',
             // Internal cron callback authenticates with PAYMENT_SWEEP_WORKER_SECRET.

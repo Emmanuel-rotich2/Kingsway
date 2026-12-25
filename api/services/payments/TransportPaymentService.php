@@ -166,7 +166,8 @@ class TransportPaymentService
     public function reconcileEntitlement(int $entitlementId, int $studentId, float $amount, string $provider, string $providerReference, ?int $financialAccountId = null): bool
     {
         if (!$financialAccountId) throw new RuntimeException('A transport receiving account is required for legacy payment references.');
-        $payment=$this->recordConfirmed($entitlementId,['amount'=>$amount,'payment_method'=>'mpesa','provider_name'=>$provider,'provider_reference'=>$providerReference,'verified_provider_callback'=>true,'financial_account_id'=>$financialAccountId],0,$financialAccountId);
+        $method = in_array(ProviderCodes::canonical($provider), ['kcb_buni', 'generic_bank'], true) ? 'bank_transfer' : 'mpesa';
+        $payment=$this->recordConfirmed($entitlementId,['amount'=>$amount,'payment_method'=>$method,'provider_name'=>$provider,'provider_reference'=>$providerReference,'verified_provider_callback'=>true,'financial_account_id'=>$financialAccountId],0,$financialAccountId);
         $this->notifyParent($studentId,$amount,$providerReference); return (bool)$payment;
     }
 

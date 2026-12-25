@@ -89,11 +89,11 @@ class ControllerRouter
             // Map IPN resource paths to correct KCB method names
             if ($controllerName === 'payments' && $resource && strpos($resource, '1.0.0-') === 0) {
                 if (strpos($resource, '1.0.0-validation') === 0) {
-                    $resource = 'kcb-validation';
+                    $resource = 'kcb-ipn-validation';
                 } elseif (strpos($resource, '1.0.0-till-notification') === 0) {
-                    $resource = 'kcb-notification';
+                    $resource = 'kcb-ipn-till-notification';
                 } elseif (strpos($resource, '1.0.0-account-notification') === 0) {
-                    $resource = 'kcb-notification';
+                    $resource = 'kcb-ipn-account-notification';
                 }
             }
 

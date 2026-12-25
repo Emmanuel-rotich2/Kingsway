@@ -156,14 +156,28 @@
       setStatus('Drafting…', '');
 
       const question = buildPrompt();
-      if (!question) {
-        setStatus('There is nothing to draft from yet — fill in a title or a note first.', 'error');
+      if (!question || !String(question).trim()) {
+        setStatus('There is nothing to draft from yet — fill related fields on this form first, or type a short note.', 'error');
         stopBtn.hidden = true;
         return;
       }
 
+      // Build page_context from the target field (not the button that was
+      // just clicked), so sibling form values travel with the request.
+      const pageCtx = getPageContext();
+      const targetEl = typeof liveTarget === 'function' ? null : resolve(liveTarget);
+      if (targetEl && typeof collectFormContext === 'function') {
+        pageCtx.form_fields = collectFormContext(targetEl);
+        pageCtx.field = {
+          id: targetEl.id || '',
+          name: targetEl.name || '',
+          label: fieldLabel(targetEl),
+          type: targetEl.type || targetEl.tagName.toLowerCase(),
+        };
+        pageCtx.modalTitle = pageCtx.modalTitle || modalTitle(targetEl);
+      }
       stream = api(question, route, moduleName, {
-        page_context: getPageContext(),
+        page_context: pageCtx,
         onDelta: (text) => {
           acc += text;
           writeLive(acc);
@@ -540,7 +554,7 @@
     const route = normalizeRoute(window.REQUESTED_ROUTE || location.pathname);
     const title = (document.querySelector('h1,h2,.page-title,.card-title')?.textContent || '').trim().slice(0, 120);
     const modal = document.querySelector('.modal.show .modal-title, .modal.show h5, .modal.show h4');
-    const modalTitle = (modal?.textContent || '').trim().slice(0, 120);
+    const modalTitleText = (modal?.textContent || '').trim().slice(0, 120);
     const active = document.activeElement;
     const field = active && (active.matches?.('input,textarea,[contenteditable="true"]')) ? {
       id: active.id || '', name: active.name || '', label: fieldLabel(active), type: active.type || active.tagName.toLowerCase()
@@ -548,7 +562,10 @@
     const filters = Array.from(document.querySelectorAll('select[name],input[type="search"],input[name*="date" i]')).slice(0,8).map(el=>({
       name: el.name || el.id || 'filter', value: (el.value||'').toString().slice(0,60)
     })).filter(f=>f.name);
-    return { route, title, modalTitle, field, filters };
+    const form_fields = active && typeof collectFormContext === 'function'
+      ? collectFormContext(active).map((f) => ({ label: f.label, value: f.value }))
+      : [];
+    return { route, title, modalTitle: modalTitleText, field, filters, form_fields };
   }
 
   function mountPageAssist() {
@@ -843,22 +860,59 @@
     window.addEventListener('kingsway:page-loaded', () => { $('kwAiRoute').textContent = '· ' + routeLabel(); renderChips(); });
   }
 
-  /* ── Generic modal/form drafting coverage ───────────────────────────────
-     Any authenticated page modal with a meaningful text field gets a
-     "Draft with AI" control automatically. This gives Layer 3 coverage
-     across the system without per-page wiring; explicit mounts still win
-     because mount() marks buttons data-ai-draft-bound. */
+  /* ── Form-field drafting (relevant prose only) ──────────────────────────
+     Auto "Draft with AI" is for writing prose — notes, reasons, messages,
+     descriptions — not for names, phones, amounts, codes or filters.
+     Explicit AiInlineDraft.mount() and data-ai-draftable="1" still win.
+     data-ai-draft-skip="1" opts a field out. */
+  const AI_PROSE_HINT = /note|notes|comment|comments|description|reason|reasons|remark|remarks|message|body|content|summary|narrative|observation|feedback|announcement|letter|circular|memo|minutes|agenda|objective|objectives|goal|goals|purpose|justification|explanation|instruction|instructions|recommendation|outcome|resolution|findings|biography|bio|about|story|caption|subject(?!_id)|title|detail|details|review|appraisal|reflection|statement|introduction|conclusion|allegation|allegation_text|incident_desc|case_note|action_taken|follow.?up|parent.?message|sms.?body|email.?body|whatsapp|post.?body|page.?content|seo.?description|meta.?description|vacancy.?description|job.?description|terms|policy|guideline|criteria|learning.?outcome|strand.?note|scheme.?note|lesson.?note|marking.?comment|report.?comment|teacher.?comment|class.?comment|welfare.?note|counselling.?note|health.?note|discipline.?note|sanction.?note|approval.?note|rejection.?reason|cancel.?reason|void.?reason|narration/i;
+  const AI_IDENTITY_HINT = /(?:^|[^a-z])(?:(?:first|last|middle|full|other|maiden|sur)[_ -]?)?names?(?:[^a-z]|$)|admission|adm[_ -]?no|student[_ -]?no|staff[_ -]?no|phone|mobile|msisdn|email|e[_ -]?mail|username|login|password|passcode|\bpin\b|otp|token|secret|national[_ -]?id|id[_ -]?number|passport|\bkra\b|nssf|nhif|shif|bank|account[_ -]?number|account[_ -]?name|shortcode|paybill|till|iban|swift|amount|price|qty|quantity|unit[_ -]?price|balance|(?:^|[^a-z])code(?:[^a-z]|$)|(?:^|[^a-z])ref(?:erence)?(?:[^a-z]|$)|receipt|invoice[_ -]?no|cheque|search|filter|date|time|year|month|day|(?:^|[^a-z])grade(?:[^a-z]|$)|(?:^|[^a-z])stream(?:[^a-z]|$)|(?:^|[^a-z])class(?:[^a-z]|$)|section|room|bed|vehicle|plate|reg[_ -]?no|latitude|longitude|gps|coordinate|score|mark|percent|percentage|weight|(?:^|[^a-z])age(?:[^a-z]|$)|dob|birth/i;
+
+  function fieldFingerprint(el) {
+    return [
+      el.name || '',
+      el.id || '',
+      el.getAttribute('placeholder') || '',
+      el.getAttribute('aria-label') || '',
+      el.dataset.field || '',
+      el.className || '',
+      fieldLabel(el),
+    ].join(' ');
+  }
+
+  function isIdentityOrStructuredField(el) {
+    const key = `${el.name || ''} ${el.id || ''}`.replace(/([a-z])([A-Z])/g, '$1_$2');
+    const fp = fieldFingerprint(el);
+    return AI_IDENTITY_HINT.test(key) || AI_IDENTITY_HINT.test(fp);
+  }
+
   function isDraftableField(el) {
     if (!el || el.disabled || el.readOnly) return false;
-    if (el.closest('#kwAiAssistPanel')) return false;
+    if (el.closest('#kwAiAssistPanel, #globalAiAssistantPanel, .public-ai-assistant')) return false;
     if (el.dataset.aiDraftAuto === '1' || el.dataset.aiDraftSkip === '1') return false;
+    if (el.dataset.aiDraftable === '1' || el.dataset.aiDraftable === 'true') return true;
     const tag = el.tagName;
-    if (tag === 'TEXTAREA') return true;
+    const fp = fieldFingerprint(el);
+    if (isIdentityOrStructuredField(el)) {
+      return false;
+    }
+    if (tag === 'TEXTAREA') {
+      // Long free-text areas are the primary drafting surface unless they are
+      // clearly an identity / code field (rare, but keep the blocklist).
+      return true;
+    }
+    if (el.isContentEditable) return true;
     if (tag === 'INPUT') {
       const t = (el.type || 'text').toLowerCase();
-      return ['text','search','email','url','tel'].includes(t);
+      // Never draft into contact, credential or lookup inputs.
+      if (['email', 'tel', 'search', 'password', 'number', 'date', 'time', 'datetime-local', 'month', 'week', 'url', 'hidden', 'file', 'checkbox', 'radio', 'range', 'color', 'button', 'submit', 'reset'].includes(t)) {
+        return false;
+      }
+      if (t !== 'text' && t !== '') return false;
+      // Single-line text only when the field is clearly prose.
+      return AI_PROSE_HINT.test(fp);
     }
-    return !!el.isContentEditable;
+    return false;
   }
 
   function fieldLabel(el) {
@@ -867,14 +921,68 @@
       const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
       if (lbl?.textContent?.trim()) return lbl.textContent.trim().replace(/[*:]+$/,'').trim();
     }
+    const wrapLabel = el.closest('.mb-3, .form-group, .form-floating, .col, .row > div')?.querySelector('label');
+    if (wrapLabel?.textContent?.trim()) return wrapLabel.textContent.trim().replace(/[*:]+$/,'').trim().slice(0, 60);
     const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || el.id || 'this field';
     return String(aria).replace(/[_-]+/g,' ').replace(/[*:]+$/,'').trim().slice(0, 60);
   }
 
   function modalTitle(el) {
-    const modal = el.closest('.modal');
-    const t = modal?.querySelector('.modal-title, h5, h4, h3')?.textContent?.trim();
+    const modal = el.closest('.modal, .offcanvas');
+    const t = modal?.querySelector('.modal-title, .offcanvas-title, h5, h4, h3')?.textContent?.trim();
     return t ? t.slice(0, 80) : '';
+  }
+
+  /**
+   * Already-filled inputs in the same form/modal — the draft should use these
+   * facts instead of inventing them. Sensitive and empty values are skipped.
+   */
+  function collectFormContext(el) {
+    const root = el.closest('form, .modal.show, .modal, .offcanvas.show, .offcanvas, .card, .panel, section') || el.form;
+    if (!root) return [];
+    const out = [];
+    const seen = new Set();
+    root.querySelectorAll('input, select, textarea').forEach((f) => {
+      if (f === el || f.disabled) return;
+      const type = (f.type || '').toLowerCase();
+      if (['password', 'hidden', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color'].includes(type)) return;
+      if ((type === 'checkbox' || type === 'radio') && !f.checked) return;
+      const key = (f.name || f.id || '').toLowerCase();
+      if (/password|passcode|pin|otp|secret|token|credential|api[_-]?key/.test(key)) return;
+      let value = '';
+      if (f.tagName === 'SELECT') {
+        const opt = f.options?.[f.selectedIndex];
+        value = (opt?.text || opt?.value || '').trim();
+        if (!value || /^select\b/i.test(value) || value === '—' || value === '-') return;
+      } else if (type === 'checkbox' || type === 'radio') {
+        value = (f.value && f.value !== 'on' ? f.value : fieldLabel(f)).trim();
+      } else {
+        value = String(f.value || '').trim();
+      }
+      if (!value) return;
+      const label = fieldLabel(f);
+      const dedupe = (label + '|' + value).toLowerCase();
+      if (seen.has(dedupe)) return;
+      seen.add(dedupe);
+      out.push({ label, value: value.slice(0, 240) });
+    });
+    return out.slice(0, 24);
+  }
+
+  function buildFieldPrompt(el, label, route, mt) {
+    // Keep the question short (gateway caps ~500 chars). Sibling form values
+    // travel in page_context.form_fields so the model still sees them.
+    const existing = (el.value || el.textContent || '').trim();
+    const formCtx = collectFormContext(el);
+    const filled = formCtx.slice(0, 6).map((f) => `${f.label}=${f.value}`.slice(0, 60));
+    const parts = [
+      `Draft only the "${label}" field`,
+      mt ? `on form "${mt}"` : `on page ${String(route || 'page').replace(/_/g, ' ')}`,
+      filled.length ? `using: ${filled.join('; ')}` : (existing ? '' : 'from the form context'),
+      existing ? `Improve/continue: ${existing.slice(0, 120)}` : '',
+      'Professional, specific, no invented private data, no preamble.',
+    ].filter(Boolean);
+    return parts.join('. ').slice(0, 480);
   }
 
   function autoMountField(el) {
@@ -882,18 +990,17 @@
     if (el.dataset.aiDraftAuto === '1' || el.dataset.aiDraftBoundTarget === '1') return;
     if (el.id && document.querySelector(`[data-ai-draft-bound="1"][data-ai-draft-target="${CSS.escape(el.id)}"]`)) return;
     const next = el.nextElementSibling;
-    if (next && next.querySelector && next.querySelector('[id$="AiHost"],[id*="AiHost"],[id*="DraftBtn"],[id*="Draft"]')) return;
+    if (next && next.querySelector && next.querySelector('[id$="AiHost"],[id*="AiHost"],[id*="DraftBtn"],.ai-draft-auto-wrap')) return;
     const parent = el.parentElement;
     if (parent && el.id) {
       const covers = Array.from(parent.querySelectorAll('[data-ai-draft-bound="1"]'))
         .some((b) => b.dataset.aiDraftTarget === el.id);
       if (covers) return;
     }
-    const modal = el.closest('.modal, .offcanvas, form, .card, .panel, section');
-    if (!modal && el.tagName === 'INPUT') return;
-    if (el.tagName === 'INPUT' && /search|filter|date|time|number|amount|price|qty|quantity|phone|otp|code|password|pin/i.test((el.name||'')+(el.id||'')+(el.placeholder||'')+(el.type||''))) return;
+    // Single-line prose inputs only inside a form surface; textareas anywhere.
+    const surface = el.closest('.modal, .offcanvas, form, .card, .panel, section');
+    if (!surface && el.tagName === 'INPUT') return;
     const label = fieldLabel(el);
-    if (/search|filter/i.test(label) && el.tagName === 'INPUT') return;
     const host = document.createElement('div');
     host.className = 'ai-draft-host-auto';
     const btn = document.createElement('button');
@@ -901,8 +1008,6 @@
     btn.className = 'btn btn-link btn-sm p-0 ai-draft-auto-btn';
     btn.innerHTML = '<i class="bi bi-stars me-1"></i>Draft with AI';
     btn.style.fontSize = '.78rem';
-    // Draftable fields authored without an id (common in hand-built modals)
-    // still need a stable handle for Insert-into-field targeting.
     if (!el.id) { el.id = 'kwAiField' + (++__aiFieldSeq); }
     btn.dataset.aiDraftTarget = el.id;
     const wrap = document.createElement('div');
@@ -916,29 +1021,14 @@
     const mt = modalTitle(el);
     mount({
       button: btn, host: host, route, module: moduleName, liveTarget: el, label: `Draft ${label}`,
-      prompt: () => {
-        const ctx = [mt ? `Modal/form: ${mt}` : '', `Field: ${label}`, `Page: ${route.replace(/_/g,' ')}`].filter(Boolean).join('\n');
-        const existing = (el.value || el.textContent || '').trim();
-        return `Draft content for the field "${label}" on the Kingsway school system page. ${ctx}.\n${existing ? `Existing text to improve/continue:\n${existing}\n` : ''}Write only the field content, professional and clear. Do not invent private learner data.`;
-      },
+      prompt: () => buildFieldPrompt(el, label, route, mt),
     });
   }
 
-  function scanAutoDraft(root) {
-    const scope = root && root.querySelectorAll ? root : document;
-    const fields = scope.querySelectorAll('textarea, input[type="text"], input:not([type]), input[type="search"], input[type="email"], input[type="url"], [contenteditable="true"]');
-    fields.forEach(autoMountField);
-  }
-
   // ---------------------------------------------------------------------------
-  // Universal L3 form coverage.
-  //
-  // Every draftable field on EVERY page gets an inline "Draft with AI" affordance:
-  // textareas, plain text/email/url inputs, contenteditable surfaces, plus any
-  // field that appears later inside a modal, offcanvas, JS-rendered card or a
-  // soft-navigated page fragment. Pages that hand-author their own mount()
-  // (CMS drafts) keep their labelled buttons; this scanner is the universal
-  // floor so no form on any of the 466 routes is left without inline drafting.
+  // Relevant-field coverage only: prose textareas / note-like inputs, plus any
+  // field marked data-ai-draftable="1". Explicit page mounts (CMS, etc.) keep
+  // their own buttons. Identity, money, codes and filters never auto-draft.
   // ---------------------------------------------------------------------------
   const AI_MODULE_HINTS = [
     ['finance', /fee|financ|payment|invoice|payroll|budget|expense|mpesa|kcb|bursar|arrear|payslip|requisition|petty|disburse|reconcil|ledger|voucher|statutory|remittance/i],
@@ -975,9 +1065,10 @@
 
   function scanAutoDraft(root) {
     const scope = root && root.querySelectorAll ? root : document;
+    // Email/tel/search/url are never auto-draft targets. Opt-in via
+    // data-ai-draftable="1" or an explicit AiInlineDraft.mount().
     const fields = scope.querySelectorAll(
-      'textarea, input[type="text"], input:not([type]), input[type="email"], input[type="url"], ' +
-      'input[type="tel"], [contenteditable="true"], [data-ai-draftable="1"]'
+      'textarea, input[type="text"], input:not([type]), [contenteditable="true"], [data-ai-draftable="1"]'
     );
     fields.forEach(autoMountField);
   }
@@ -1024,5 +1115,11 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
   }
 
-  window.AiInlineDraft = { mount, mountPageAssist, __debug: { pageTasksFor, userRoleKeys, normalizeRoute, getPageContext, resolvePageEntry } };
+  window.AiInlineDraft = {
+    mount,
+    mountPageAssist,
+    collectFormContext,
+    isDraftableField,
+    __debug: { pageTasksFor, userRoleKeys, normalizeRoute, getPageContext, resolvePageEntry, collectFormContext, isDraftableField, AI_PROSE_HINT, AI_IDENTITY_HINT },
+  };
 })();

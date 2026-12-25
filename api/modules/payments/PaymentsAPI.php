@@ -2,12 +2,11 @@
 namespace App\API\Modules\payments;
 
 /**
- * PaymentsAPI - Handles all payment webhook logic for bank, mpesa, etc.
+ * PaymentsAPI - Handles all payment webhook logic for KCB Buni, M-Pesa, etc.
  * All methods return associative arrays for controller use.
  */
 
 use App\API\Services\ReadReplicaService;
-use App\API\Services\payments\BankPaymentWebhook;
 use App\API\Services\payments\MpesaPaymentService;
 use App\API\Services\payments\MpesaB2CService;
 use App\API\Services\payments\KcbWebhookVerifier;
@@ -1075,12 +1074,11 @@ class PaymentsAPI extends BaseAPI
         $verifier = new \App\API\Services\payments\KcbWebhookVerifier();
         if ($verifier->shouldEnforce() && !$verifier->verify($headers, $rawBody)) {
             \App\API\Services\Logger::legacyError('[PaymentsAPI] Rejected KCB validation with invalid RSA signature.');
-            return [
-                'transactionID' => $validationData['requestId'] ?? '',
-                'statusCode' => '1',
-                'statusMessage' => 'Invalid callback signature',
-                'creditAccountIdentifier' => '',
-            ];
+            return $this->kcbValidationReply(
+                (string) ($validationData['requestId'] ?? ''),
+                '1',
+                'Invalid callback signature'
+            );
         }
         (new \App\API\Services\UploadService())->writeFile(
             $logFileRaw,
@@ -1111,57 +1109,57 @@ class PaymentsAPI extends BaseAPI
                 $this->timestamp . " - PARSED DATA:\n" . print_r($validationData, true) . "\n\n",
                 FILE_APPEND
             );
-            $requestId = $validationData['requestId'] ?? '';
+            $requestId = trim((string) ($validationData['requestId'] ?? ''));
             $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($validationData['customerReference'] ?? ''));
-            $organizationReference = $validationData['organizationReference'] ?? '';
+            $organizationReference = trim((string) ($validationData['organizationReference'] ?? ''));
             $creditAccountIdentifier = '';
+            if ($requestId === '' || $customerReference === '' || $organizationReference === '') {
+                (new \App\API\Services\UploadService())->writeFile(
+                    $logFile,
+                    $this->timestamp . " - REJECTED: Missing requestId, customerReference or organizationReference\n\n",
+                    FILE_APPEND
+                );
+                return $this->kcbValidationReply(
+                    $requestId,
+                    '1',
+                    'requestId, customerReference and organizationReference are required'
+                );
+            }
             $structuredStudentId = 0;
             $structuredStudentName = '';
             $structuredPurpose = '';
-
-            // Validation only runs for KCB's own channels (app, branch,
-            // agents, internet banking). Transport is paid by mobile money
-            // only, so a T-<admission> reference is refused here before the
-            // payer is charged.
-            if ((new ReferenceNormalizer())->purposeFromReference((string) $customerReference) === 'transport') {
-                (new \App\API\Services\UploadService())->writeFile(
-                    $logFile,
-                    $this->timestamp . " - REJECTED: Transport reference '{$customerReference}' on a KCB channel\n\n",
-                    FILE_APPEND
-                );
-                return [
-                    'transactionID' => $requestId,
-                    'statusCode' => '1',
-                    'statusMessage' => 'Transport is paid by M-Pesa only. Use the admission number to pay school fees.',
-                    'CustomerName' => '',
-                    'billAmount' => '0.00',
-                    'currency' => 'KES',
-                    'billType' => 'PARTIAL',
-                    'creditAccountIdentifier' => '',
-                ];
-            }
 
             // Resolve the destination ledger read-only.
             // Validation is a PRE-AUTHORISATION callback: KCB asks whether to
             // accept the money BEFORE the customer pays, so this must never
             // create a ledger entry. routeIncoming() posts money and must not
-            // be called here. This covers structured (TRN-/U-) references and
-            // bare admission numbers through one resolver instead of two
-            // parallel lookup paths.
-            $resolved = (new \App\API\Services\payments\PaymentRoutingService($this->db))->resolveReference(
+            // be called here. Spec request fields are requestId,
+            // customerReference and organizationReference. Host-to-host cash
+            // deposits use the admission number; organizationReference can
+            // identify the fees or transport collection point.
+            $accountHint = trim((string) ($validationData['creditAccountIdentifier'] ?? ''));
+            if ($accountHint === '') {
+                $accountHint = trim((string) $organizationReference);
+            }
+            $router = new \App\API\Services\payments\PaymentRoutingService($this->db);
+            $accountMapped = $accountHint !== '' && $router->isConfiguredAccount('kcb_buni', $accountHint);
+            $resolved = $router->resolveReference(
                 'kcb_buni',
                 $customerReference,
-                $validationData['creditAccountIdentifier'] ?? null
+                $accountHint !== '' ? $accountHint : null
             );
             if ($resolved['ok']) {
                 $structuredStudentId = (int) $resolved['student_id'];
                 $structuredStudentName = (string) $resolved['student_name'];
                 $structuredPurpose = (string) $resolved['purpose'];
-                // Echo the provider-side collection point for this purpose; an
-                // empty creditAccountIdentifier leaves KCB without a
-                // destination account to credit.
+                // Spec requires creditAccountIdentifier: the school account
+                // that should receive this bill.
                 $creditAccountIdentifier = (string) ($resolved['collection_account_identifier'] ?? '');
-            } elseif (preg_match('/^(FEE|TRN|U|UC|UNIFORM)-/i', (string)$customerReference) || preg_match('/^T-/i', (string)$customerReference)) {
+            } elseif (
+                preg_match('/^(FEE|TRN|U|UC|UNIFORM)-/i', (string)$customerReference)
+                || preg_match('/^T-/i', (string)$customerReference)
+                || $accountMapped
+            ) {
                 // A structured reference must resolve to a registered bill.
                 // Reject it here so KCB refuses the money rather than accepting
                 // it into an unreconcilable state.
@@ -1303,16 +1301,14 @@ class PaymentsAPI extends BaseAPI
                 $u->execute([(int) $student['id']]);
                 $billAmount = (float) $u->fetchColumn();
             }
-            $response = [
-                'transactionID' => $requestId,
-                'statusCode' => '0',
-                'statusMessage' => 'Success',
-                'CustomerName' => $student['full_name'],
-                'billAmount' => number_format($billAmount, 2, '.', ''),
-                'currency' => 'KES',
-                'billType' => 'PARTIAL',
-                'creditAccountIdentifier' => $creditAccountIdentifier
-            ];
+            $response = $this->kcbValidationReply(
+                (string) $requestId,
+                '0',
+                'Success',
+                (string) $student['full_name'],
+                number_format($billAmount, 2, '.', ''),
+                $creditAccountIdentifier
+            );
             \App\API\Includes\FileLogger::write('payments', [
                 'type' => 'webhook',
                 'source' => 'kcb_validation',
@@ -1339,18 +1335,55 @@ class PaymentsAPI extends BaseAPI
                 $this->timestamp . " - ERROR: " . $e->getMessage() . "\n" . $e->getTraceAsString() . "\n\n",
                 FILE_APPEND
             );
-            return [
-                'transactionID' => $validationData['requestId'] ?? 'UNKNOWN',
-                'statusCode' => '1',
-                'statusMessage' => 'System error. Please try again later.',
-                'CustomerName' => '',
-                'billAmount' => '0.00',
-                'currency' => 'KES',
-                'billType' => 'PARTIAL',
-                'creditAccountIdentifier' => $creditAccountIdentifier
-            ];
+            return $this->kcbValidationReply(
+                (string) ($validationData['requestId'] ?? 'UNKNOWN'),
+                '1',
+                'System error. Please try again later.',
+                '',
+                '0.00',
+                $creditAccountIdentifier
+            );
         }
 
+    }
+
+    /**
+     * KCB bill-validation responses must carry every mandatory spec field.
+     *
+     * @return array{transactionID:string,statusCode:string,statusMessage:string,CustomerName:string,billAmount:string,currency:string,billType:string,creditAccountIdentifier:string}
+     */
+    private function kcbValidationReply(
+        string $transactionId,
+        string $statusCode,
+        string $statusMessage,
+        string $customerName = '',
+        string $billAmount = '0.00',
+        string $creditAccountIdentifier = ''
+    ): array {
+        return [
+            'transactionID' => $transactionId,
+            'statusCode' => $statusCode,
+            'statusMessage' => $statusMessage,
+            'CustomerName' => $customerName,
+            'billAmount' => $billAmount,
+            'currency' => 'KES',
+            'billType' => 'PARTIAL',
+            'creditAccountIdentifier' => $creditAccountIdentifier,
+        ];
+    }
+
+    /**
+     * KCB bill-notification responses must carry every mandatory spec field.
+     *
+     * @return array{transactionID:string,statusCode:string,statusMessage:string}
+     */
+    private function kcbNotificationReply(string $transactionId, string $statusCode, string $statusMessage): array
+    {
+        return [
+            'transactionID' => $transactionId,
+            'statusCode' => $statusCode,
+            'statusMessage' => $statusMessage,
+        ];
     }
     /**
      * Process KCB Bank Transfer Callback
@@ -1637,22 +1670,29 @@ class PaymentsAPI extends BaseAPI
      * @param array $headers
      * @return array
      */
-    public function processKcbNotification(array $notificationData, array $headers)
+    public function processKcbNotification(array $notificationData, array $headers, string $channel = 'account')
     {
         $rawBody = (string) ($headers['__raw_body'] ?? json_encode($notificationData));
         $verifier = new KcbWebhookVerifier();
         if ($verifier->shouldEnforce() && !$verifier->verify($headers, $rawBody)) {
             \App\API\Services\Logger::legacyError('[PaymentsAPI] Rejected KCB notification with invalid RSA signature.');
-            return [
-                'transactionID' => $notificationData['requestId'] ?? '',
-                'statusCode' => '1',
-                'statusMessage' => 'Invalid callback signature'
-            ];
+            return $this->kcbNotificationReply(
+                (string) ($notificationData['requestId'] ?? ($notificationData['header']['originatorConversationID'] ?? '')),
+                '1',
+                'Invalid callback signature'
+            );
         }
         // Till IPN has a nested envelope; normalize it to the account-IPN
-        // fields consumed by the existing fee-allocation path.
+        // fields in the KCB Validation & IPN specification.
         $nested = $notificationData['requestPayload']['additionalData']['notificationData'] ?? null;
-        if (is_array($nested)) {
+        if ($channel === 'till' && !is_array($nested)) {
+            return $this->kcbNotificationReply(
+                (string) ($notificationData['header']['originatorConversationID'] ?? ($notificationData['header']['messageID'] ?? '')),
+                '1',
+                'Till notification envelope is required'
+            );
+        }
+        if ($channel === 'till' && is_array($nested)) {
             $notificationData = [
                 'transactionReference' => $nested['transactionID'] ?? '',
                 'requestId' => $notificationData['header']['originatorConversationID'] ?? ($notificationData['header']['messageID'] ?? ''),
@@ -1688,6 +1728,22 @@ class PaymentsAPI extends BaseAPI
                 $this->timestamp . " - PARSED DATA:\n" . print_r($notificationData, true) . "\n\n",
                 FILE_APPEND
             );
+            if ($channel === 'account') {
+                foreach ([
+                    'transactionReference', 'requestId', 'channelCode', 'timestamp',
+                    'transactionAmount', 'currency', 'customerReference', 'customerName',
+                    'customerMobileNumber', 'balance', 'narration', 'creditAccountIdentifier',
+                    'organizationShortCode', 'tillNumber',
+                ] as $requiredField) {
+                    if (!array_key_exists($requiredField, $notificationData)) {
+                        return $this->kcbNotificationReply(
+                            (string) ($notificationData['requestId'] ?? ''),
+                            '1',
+                            $requiredField . ' is required'
+                        );
+                    }
+                }
+            }
             $transactionReference = $notificationData['transactionReference'] ?? '';
             $requestId = $notificationData['requestId'] ?? '';
             $customerReference = \App\API\Services\payments\KcbMpesaExpressService::stripAccountPrefix((string) ($notificationData['customerReference'] ?? ''));
@@ -1707,7 +1763,7 @@ class PaymentsAPI extends BaseAPI
             // are treated as provider notifications after amount validation.
             $providerStatus = strtolower(trim((string)($notificationData['transactionStatus'] ?? ($notificationData['status'] ?? ''))));
             if ($providerStatus !== '' && !in_array($providerStatus, ['success', 'successful', 'processed', 'completed', 'confirmed', '0'], true)) {
-                return ['transactionID'=>$requestId,'statusCode'=>'0','statusMessage'=>'Failed provider notification acknowledged; no payment was posted'];
+                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received');
             }
             if (empty($transactionReference) || empty($customerReference) || $transactionAmount <= 0) {
                 throw new \Exception("Missing required fields: TransRef={$transactionReference}, CustRef={$customerReference}, Amount={$transactionAmount}", self::KCB_REJECTION);
@@ -1718,158 +1774,29 @@ class PaymentsAPI extends BaseAPI
             $stkCredited = $this->db->prepare("SELECT id FROM mpesa_transactions WHERE mpesa_code = ? AND status IN ('processed','reconciled') LIMIT 1");
             $stkCredited->execute([(string) $transactionReference]);
             if ($stkCredited->fetchColumn()) {
-                return ['transactionID'=>$requestId,'statusCode'=>'0','statusMessage'=>'Notification received successfully (already processed)'];
+                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received');
             }
-            if (preg_match('/^(FEE|TRN|U|UC|UNIFORM)-/i', (string)$customerReference) || preg_match('/^T-/i', (string)$customerReference) || (new \App\API\Services\payments\PaymentRoutingService($this->db))->isConfiguredAccount('kcb_buni', $notificationData['creditAccountIdentifier'] ?? null)) {
-                try {
-                    $routed = (new \App\API\Services\payments\PaymentRoutingService($this->db))->routeIncoming('kcb_buni', $notificationData, $transactionReference, $transactionAmount, $notificationData['creditAccountIdentifier'] ?? null, $customerReference);
-                    return ['transactionID'=>$requestId,'statusCode'=>'0','statusMessage'=>($routed['status'] ?? '') === 'processed' ? 'Notification received successfully' : 'Received for manual reconciliation'];
-                } catch (\Throwable $routingError) {
-                    \App\API\Services\Logger::legacyError('[PaymentsAPI] KCB routing error: '.$routingError->getMessage());
-                    // An internal failure — a stale read projection, a database
-                    // error, a failed ledger posting — must never be acknowledged
-                    // as success. KCB treats statusCode 0 as final and stops
-                    // retrying, which would leave confirmed money in the bank
-                    // with no journal and no automated recovery. Return a
-                    // retryable failure so the provider re-delivers.
-                    return ['transactionID'=>$requestId,'statusCode'=>'1','statusMessage'=>'Notification could not be processed; provider will retry'];
-                }
+            $creditedAccount = trim((string) ($notificationData['creditAccountIdentifier'] ?? ''));
+            if ($creditedAccount === '') {
+                return $this->kcbNotificationReply((string) $requestId, '1', 'creditAccountIdentifier is required');
             }
-            $this->db->beginTransaction();
+            $router = new \App\API\Services\payments\PaymentRoutingService($this->db);
             try {
-                $studentDirectory = \App\API\Services\ReadReplicaService::qualifiedRef('student_directory');
-                $studentQuery = "SELECT student_id AS id, first_name, last_name, student_status AS status FROM {$studentDirectory} WHERE admission_no = :admission_no LIMIT 1";
-                $stmt = $this->db->prepare($studentQuery);
-                $stmt->execute(['admission_no' => $customerReference]);
-                $student = $stmt->fetch(\PDO::FETCH_ASSOC);
-                if (!$student) {
-                    throw new \Exception("Student not found: Admission number {$customerReference}", self::KCB_REJECTION);
-                }
-                $studentId = $student['id'];
-                $duplicateCheck = "SELECT id, status FROM bank_transactions WHERE transaction_ref = :transaction_ref LIMIT 1";
-                $dupStmt = $this->db->prepare($duplicateCheck);
-                $dupStmt->execute(['transaction_ref' => $transactionReference]);
-                $existing = $dupStmt->fetch(\PDO::FETCH_ASSOC);
-                if ($existing) {
-                    $this->db->rollback();
-                    (new \App\API\Services\UploadService())->writeFile(
-                        $this->logDir . '/kcb_notification.log',
-                        $this->timestamp . " - DUPLICATE: Transaction {$transactionReference} already processed (ID: {$existing['id']})\n\n",
-                        FILE_APPEND
-                    );
-                    return [
-                        'transactionID' => $requestId,
-                        'statusCode' => '0',
-                        'statusMessage' => 'Notification received successfully (already processed)'
-                    ];
-                }
-                $transDateTime = \DateTime::createFromFormat('YmdHis', $timestamp);
-                if (!$transDateTime) {
-                    $transDateTime = new \DateTime();
-                }
-                $transDateFormatted = $transDateTime->format('Y-m-d H:i:s');
-                // NOTE: status is 'recorded' (not 'processed') because
-                // sp_process_student_payment already credited the balance.
-                // Using 'processed' would fire trg_bank_payment_processed
-                // and double-credit the student.
-                $insertQuery = "INSERT INTO bank_transactions (transaction_ref, student_id, amount, transaction_date, bank_name, account_number, normalized_reference, narration, status, webhook_data, created_at) VALUES (:transaction_ref, :student_id, :amount, :transaction_date, 'KCB Bank', :account_number, :normalized_reference, :narration, 'recorded', :webhook_data, NOW())";
-                $insertStmt = $this->db->prepare($insertQuery);
-                $insertStmt->execute([
-                    'transaction_ref' => $transactionReference,
-                    'student_id' => $studentId,
-                    'amount' => $transactionAmount,
-                    'transaction_date' => $transDateFormatted,
-                    'account_number' => $customerMobile,
-                    'normalized_reference' => (new ReferenceNormalizer())->reference($customerReference),
-                    'narration' => $narration,
-                    'webhook_data' => json_encode($notificationData)
-                ]);
-                $bankTransactionId = $this->db->lastInsertId();
-
-                // Get parent_id for this student (for fee allocation)
-                $parentStmt = $this->db->prepare("SELECT parent_id FROM student_parents WHERE student_id = ? ORDER BY is_primary_contact DESC, parent_id ASC LIMIT 1");
-                $parentStmt->execute([$studentId]);
-                $parentRow = $parentStmt->fetch(\PDO::FETCH_ASSOC);
-                $parentId = $parentRow ? $parentRow['parent_id'] : null;
-
-                // Use sp_process_student_payment to properly allocate payment to fee obligations
-                $receiptNo = 'KCB-' . $transactionReference;
-                $notes = "KCB Bank payment from {$customerName} (Mobile: {$customerMobile}). {$narration}";
-
-                $spStmt = $this->db->prepare("CALL sp_process_student_payment(?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                $spStmt->execute([
-                    $studentId,
-                    $parentId,
-                    $transactionAmount,
-                    'bank_transfer',
-                    $transactionReference,
-                    $receiptNo,
-                    1, // received_by = system (1)
-                    $transDateFormatted,
-                    $notes
-                ]);
-                $spResult = $spStmt->fetch(\PDO::FETCH_ASSOC);
-                $spStmt->closeCursor();
-                $studentPaymentId = (int)($spResult['transaction_id'] ?? 0);
-
-                // The routed path posts a collection journal through
-                // FinancialPostingCoordinator. Legacy (bare admission number)
-                // notifications bypassed it, so transport and uniform cash
-                // arrived over Buni with no general-ledger entry at all —
-                // correct learner balance, invisible finance. Post inside this
-                // transaction so the ledger entry is atomic with the payment:
-                // a journal failure rolls the payment back and the provider
-                // re-delivers, rather than leaving un-journalled money.
-                if ($studentPaymentId > 0) {
-                    $feesAccount = (new \App\API\Services\payments\FinancialAccountService($this->db))->requireFor(0, 'fees', 'bank_transfer');
-                    (new FinancialPostingCoordinator($this->db))->postIncoming(
-                        'payment', $studentPaymentId, (int)$feesAccount['id'], 'fees',
-                        (string)$transactionAmount, 1, $transactionReference
-                    );
-                }
-                \App\API\Includes\FileLogger::write('payments', [
-                    'type' => 'webhook',
-                    'source' => 'kcb_bank',
-                    'webhook_data' => [
-                        'transaction_ref' => $transactionReference,
-                        'request_id' => $requestId,
-                        'customer_reference' => $customerReference,
-                        'student_id' => $studentId,
-                        'amount' => $transactionAmount,
-                        'customer_mobile' => $customerMobile,
-                        'customer_name' => $customerName,
-                        'transaction_time' => $transDateFormatted,
-                        'channel_code' => $channelCode,
-                        'org_short_code' => $orgShortCode,
-                        'balance' => $balance,
-                        'bank_transaction_id' => $bankTransactionId,
-                        'signature' => substr($signature, 0, 50) . '...',
-                    ],
-                    'status' => 'processed',
-                ]);
-                $this->db->commit();
-                $this->queueBankPaymentNotifications(
-                    $customerMobile,
-                    $customerName,
-                    $customerReference,
-                    $transactionAmount,
-                    $transactionReference
+                $routed = $router->routeIncoming('kcb_buni', $notificationData, $transactionReference, $transactionAmount, $creditedAccount, $customerReference);
+                return $this->kcbNotificationReply(
+                    (string) $requestId,
+                    '0',
+                    'Notification received'
                 );
-                (new \App\API\Services\UploadService())->writeFile(
-                    $this->logDir . '/kcb_notification.log',
-                    $this->timestamp . " - SUCCESS: KCB {$transactionReference}, Student {$customerReference} ({$student['first_name']} {$student['last_name']}), Amount: KES {$transactionAmount}, Mobile: {$customerMobile}\n\n",
-                    FILE_APPEND
-                );
-                return [
-                    'transactionID' => $requestId,
-                    'statusCode' => '0',
-                    'statusMessage' => 'Notification received successfully'
-                ];
-            } catch (\Throwable $e) {
-                if ($this->db->inTransaction()) {
-                    $this->db->rollBack();
-                }
-                throw $e;
+            } catch (\Throwable $routingError) {
+                \App\API\Services\Logger::legacyError('[PaymentsAPI] KCB routing error: '.$routingError->getMessage());
+                // An internal failure — a stale read projection, a database
+                // error, a failed ledger posting — must never be acknowledged
+                // as success. KCB treats statusCode 0 as final and stops
+                // retrying, which would leave confirmed money in the bank
+                // with no journal and no automated recovery. Return a
+                // retryable failure so the provider re-delivers.
+                return $this->kcbNotificationReply((string) $requestId, '1', 'Notification could not be processed; provider will retry');
             }
         } catch (\Throwable $e) {
             (new \App\API\Services\UploadService())->writeFile(
@@ -1885,17 +1812,17 @@ class PaymentsAPI extends BaseAPI
             // internal failure, and acknowledging it would strand confirmed
             // money with no journal, so report a retryable failure.
             if ($e->getCode() === self::KCB_REJECTION) {
-                return [
-                    'transactionID' => $notificationData['requestId'] ?? 'UNKNOWN',
-                    'statusCode' => '0',
-                    'statusMessage' => 'Received. Reference held for manual allocation.'
-                ];
+                return $this->kcbNotificationReply(
+                    (string) ($notificationData['requestId'] ?? 'UNKNOWN'),
+                    '0',
+                    'Notification received'
+                );
             }
-            return [
-                'transactionID' => $notificationData['requestId'] ?? 'UNKNOWN',
-                'statusCode' => '1',
-                'statusMessage' => 'Notification could not be processed; provider will retry'
-            ];
+            return $this->kcbNotificationReply(
+                (string) ($notificationData['requestId'] ?? 'UNKNOWN'),
+                '1',
+                'Notification could not be processed; provider will retry'
+            );
         }
     }
 
@@ -1932,212 +1859,6 @@ class PaymentsAPI extends BaseAPI
             \App\API\Services\Logger::legacyError('[PaymentsAPI] Could not queue KCB payment notifications: ' . $e->getMessage());
         }
     }
-    /**
-     * Process Bank Payment Webhook
-     * @param array $webhookData
-     * @param array $headers
-     * @return array
-     */
-    public function processBankWebhook(array $webhookData, array $headers)
-    {
-        $logFile = $this->logDir . '/bank_webhooks_raw.log';
-        $logEntry = "[{$this->timestamp}] RAW WEBHOOK:\nHeaders: " . json_encode($headers) . "\nBody: " . json_encode($webhookData) . "\n\n";
-        (new \App\API\Services\UploadService())->writeFile($logFile, $logEntry, FILE_APPEND);
-
-        try {
-            if (!$webhookData) {
-                return [
-                    'status' => false,
-                    'message' => 'Invalid JSON data'
-                ];
-            }
-            $bankService = new BankPaymentWebhook();
-            $bankName = $headers['X-Bank-Name'] ?? $webhookData['bank'] ?? $webhookData['bank_name'] ?? 'Generic Bank';
-
-            $routingReference = $webhookData['customerReference'] ?? $webhookData['customer_reference'] ?? $webhookData['reference'] ?? $webhookData['narration'] ?? '';
-            $bankAccount = $webhookData['accountNumber'] ?? $webhookData['account_number'] ?? null;
-            $bankStatus = strtolower(trim((string)($webhookData['transactionStatus'] ?? ($webhookData['status'] ?? ($webhookData['resultStatus'] ?? '')))));
-            if ($bankStatus !== '' && !in_array($bankStatus, ['success', 'successful', 'processed', 'completed', 'confirmed', 'posted', '0'], true)) {
-                return ['status'=>true,'message'=>'Failed bank notification acknowledged; no payment was posted'];
-            }
-            if (preg_match('/(FEE|TRN|U|UNIFORM)-/i', (string)$routingReference) || preg_match('/^T-/i', (string)$routingReference) || (new \App\API\Services\payments\PaymentRoutingService($this->db))->isConfiguredAccount('generic_bank', $bankAccount)) {
-                $routingReference = strtoupper((string)preg_replace('/.*?((?:FEE|TRN)-[A-Za-z0-9_-]+).*/i', '$1', (string)$routingReference));
-                try {
-                    $routed = (new \App\API\Services\payments\PaymentRoutingService($this->db))->routeIncoming('generic_bank', $webhookData, (string)($webhookData['transactionReference'] ?? $webhookData['transaction_ref'] ?? $webhookData['reference_number'] ?? ''), (float)($webhookData['transactionAmount'] ?? $webhookData['amount'] ?? 0), $webhookData['accountNumber'] ?? $webhookData['account_number'] ?? null, $routingReference);
-                    return ['status'=>($routed['status'] ?? '') === 'processed','message'=>($routed['status'] ?? '') === 'processed' ? 'Payment routed successfully' : 'Payment received for manual reconciliation','data'=>$routed];
-                } catch (\Throwable $routingError) {
-                    \App\API\Services\Logger::legacyError('[PaymentsAPI] bank routing error: '.$routingError->getMessage());
-                    return $this->holdBankDeposit($webhookData, (string) $routingReference, $bankAccount, $routingError->getMessage());
-                }
-            }
-
-            // Use BankPaymentWebhook's flexible extractors to handle various field names
-            $accountRef = $this->extractAccountNumber($webhookData);
-            $narration = strtolower($webhookData['narration'] ?? '');
-            $handled = false;
-            $result = null;
-
-            // If we got an account reference, try to process it as a bank payment
-            if ($accountRef) {
-                // Check account reference type and route accordingly
-                if (preg_match('/^\d{5,}$/', $accountRef)) {
-                    // Numeric account (5+ digits)
-                    $result = (strtoupper($bankName) === 'KCB')
-                        ? $bankService->processKCBPayment($webhookData)
-                        : $bankService->processGenericBankPayment($webhookData, $bankName);
-                    $handled = true;
-                } elseif (preg_match('/^(?:ADM[\/-]|KA-)/i', $accountRef) || preg_match('/^ADM\d+$/i', $accountRef)) {
-                    // Application references (ADM/2027/001) and official
-                    // admission numbers (KA-2026-0005) are both valid fee
-                    // accounts. The bank service resolves either to an
-                    // applicant or an existing learner.
-                    $result = (strtoupper($bankName) === 'KCB')
-                        ? $bankService->processKCBPayment($webhookData)
-                        : $bankService->processGenericBankPayment($webhookData, $bankName);
-                    $handled = true;
-                } elseif (stripos($accountRef, 'TRP') === 0 || strpos($narration, 'transport') !== false) {
-                    // Transport: TRP<admission> is the bank-side alias of the
-                    // canonical TRN-<admission> reference. Route it through the
-                    // payment router, which allocates to the learner's active
-                    // transport entitlement (with ledger posting) or holds it
-                    // as an unmatched transport case.
-                    $admission = trim((string) preg_replace('/^TRP[\s\/-]*/i', '', (string) $accountRef));
-                    $result = $this->routeBankDeposit($webhookData, 'TRN-' . $admission, $bankAccount);
-                    $handled = true;
-                } elseif (stripos($accountRef, 'CHQ') === 0 || strpos($narration, 'cheque') !== false) {
-                    // Cheque deposit: CHQ<admission or application ref> is a fee
-                    // payment by cheque. Strip the prefix and post it like any
-                    // bank fee deposit; if it resolves to no learner, hold it.
-                    $learnerRef = trim((string) preg_replace('/^CHQ[\s\/-]*/i', '', (string) $accountRef));
-                    $chequeData = $webhookData;
-                    $chequeData['account_number'] = $learnerRef;
-                    $chequeData['account_ref'] = $learnerRef;
-                    $chequeData['narration'] = trim('Cheque deposit ' . ($webhookData['narration'] ?? ''));
-                    // processGenericBankPayment holds unknown learners as
-                    // unmatched cases itself (data.held_unmatched).
-                    $result = $learnerRef !== ''
-                        ? $bankService->processGenericBankPayment($chequeData, $bankName)
-                        : $this->holdBankDeposit($webhookData, (string) $accountRef, $bankAccount, 'Cheque deposit reference names no learner');
-                    $handled = true;
-                } elseif (stripos($accountRef, 'PAY') === 0 || strpos($narration, 'payroll') !== false) {
-                    // Payroll-tagged deposits (salary advance repayments,
-                    // overpayment refunds) have no automatic ledger: record
-                    // them for finance to allocate against the staff member.
-                    $result = $this->holdBankDeposit($webhookData, (string) $accountRef, $bankAccount, 'Payroll-tagged deposit: allocate to the staff payroll recovery manually');
-                    $handled = true;
-                } elseif (stripos($accountRef, 'DEPT') === 0 || strpos($narration, 'department') !== false) {
-                    // Department income (farm, bakery, sewing, other units):
-                    // record for finance to post to the department's income
-                    // account.
-                    $result = $this->holdBankDeposit($webhookData, (string) $accountRef, $bankAccount, 'Department income deposit: post to the department income account manually');
-                    $handled = true;
-                }
-            }
-
-            if (!$handled) {
-                // An unrecognised reference is still money in the school's
-                // account: hold it for finance rather than discarding it.
-                $result = $this->holdBankDeposit($webhookData, (string) ($accountRef ?: $routingReference), $bankAccount, 'Unrecognised bank reference: ' . ($accountRef ?: $routingReference ?: '(none)'));
-            }
-
-            // formatResponse() reports failure as status 'error' (a truthy
-            // string), so success must be checked explicitly — otherwise a
-            // rejected deposit was acknowledged as "processed successfully".
-            $status = $result['status'] ?? false;
-            $succeeded = $status === true || $status === 'success';
-            $held = !$succeeded && !empty($result['data']['held_unmatched']);
-            if ($succeeded || $held) {
-                return [
-                    'status' => true,
-                    'message' => $held ? 'Payment held for manual allocation' : ($result['message'] ?? 'Payment processed successfully'),
-                    'data' => $result['data'] ?? null
-                ];
-            }
-            return [
-                'status' => false,
-                'message' => $result['message'] ?? 'Bank payment could not be processed'
-            ];
-        } catch (\Exception $e) {
-            $errorEntry = "[{$this->timestamp}] ERROR: " . $e->getMessage() . "\n\n";
-            (new \App\API\Services\UploadService())->writeFile($logFile, $errorEntry, FILE_APPEND);
-            return [
-                'status' => false,
-                'message' => 'Bank webhook processing failed',
-                'code' => 400,
-            ];
-        }
-    }
-
-    /** Provider transaction id of a bank notification ('' when absent). */
-    private function bankTransactionId(array $webhookData): string
-    {
-        return (string) ($webhookData['transactionReference'] ?? $webhookData['transaction_ref']
-            ?? $webhookData['reference_number'] ?? $webhookData['transaction_id'] ?? $webhookData['trans_id'] ?? '');
-    }
-
-    private function bankAmount(array $webhookData): float
-    {
-        return (float) ($webhookData['transactionAmount'] ?? $webhookData['amount'] ?? $webhookData['trans_amount'] ?? 0);
-    }
-
-    /**
-     * Route a bank deposit through PaymentRoutingService with an explicit
-     * canonical reference. A routed-but-unmatched payment is still recorded
-     * (status true: the bank notification is acknowledged, finance reconciles).
-     */
-    private function routeBankDeposit(array $webhookData, string $reference, ?string $bankAccount): array
-    {
-        $tx = $this->bankTransactionId($webhookData);
-        $amount = $this->bankAmount($webhookData);
-        if ($amount <= 0) {
-            return ['status' => false, 'message' => 'Bank notification has no positive amount'];
-        }
-        $router = new \App\API\Services\payments\PaymentRoutingService($this->db);
-        if ($tx === '') {
-            return $this->holdBankDeposit($webhookData, $reference, $bankAccount, 'Bank notification has no transaction reference');
-        }
-        $routed = $router->routeIncoming('generic_bank', $webhookData, $tx, $amount, $bankAccount, $reference);
-        $processed = ($routed['status'] ?? '') === 'processed';
-        return [
-            'status' => true,
-            'message' => $processed ? 'Payment routed successfully' : 'Payment received for manual reconciliation',
-            'data' => $routed,
-        ];
-    }
-
-    /** Record a deposit in the unmatched queue for manual allocation by finance. */
-    private function holdBankDeposit(array $webhookData, string $reference, ?string $bankAccount, string $reason): array
-    {
-        $amount = $this->bankAmount($webhookData);
-        if ($amount <= 0) {
-            return ['status' => false, 'message' => 'Bank notification has no positive amount'];
-        }
-        $held = (new \App\API\Services\payments\PaymentRoutingService($this->db))->holdUnmatched(
-            'generic_bank',
-            $webhookData,
-            $this->bankTransactionId($webhookData),
-            $amount,
-            $bankAccount,
-            $reference,
-            $reason
-        );
-        return ['status' => true, 'message' => 'Payment received for manual reconciliation', 'data' => $held];
-    }
-
-    /**
-     * Extract account number from payment data (flexible field names)
-     */
-    private function extractAccountNumber($data)
-    {
-        $fields = ['account_number', 'account_ref', 'reference', 'customer_ref', 'bill_ref'];
-        foreach ($fields as $field) {
-            if (isset($data[$field]) && !empty($data[$field])) {
-                return $data[$field];
-            }
-        }
-        return null;
-    }
-
     /**
      * Append a webhook audit entry to payment_webhooks_log.
      * @param string $source

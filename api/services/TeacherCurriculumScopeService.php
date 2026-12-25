@@ -6,17 +6,24 @@ use PDO;
 
 final class TeacherCurriculumScopeService
 {
+    /** @var array<string, list<string>> */
+    private array $roleNameCache = [];
+
     public function __construct(private PDO $db) {}
 
     /**
      * System and school leadership roles require school-wide oversight. Classroom,
      * subject and intern teachers are restricted to their learning-area/class
      * assignments for the requested academic year.
+     *
+     * Leadership is detected by role *name*, not primary key: role ids differ
+     * across environments (School Administrator is id 1 locally, 4 in some
+     * exports), and id-based checks silently demoted leaders to teachers.
      */
     public function resolve(int $userId, array $roleIds, ?int $academicYearId = null): array
     {
         $roleIds = array_values(array_unique(array_map('intval', $roleIds)));
-        if (array_intersect([2, 3, 4, 5, 6], $roleIds)) {
+        if ($this->hasAcademicLeadershipRole($roleIds)) {
             return ['restricted' => false, 'academic_year_id' => $academicYearId, 'contexts' => []];
         }
 
@@ -48,7 +55,7 @@ final class TeacherCurriculumScopeService
         // This widening is for the Class Teacher role only: a Subject Teacher
         // (or intern) sees exactly the learning areas assigned to them, even
         // when a stream record happens to name them as its class teacher.
-        if (!in_array(7, $roleIds, true)) {
+        if (!$this->hasNamedRole($roleIds, '/\bclass\s*teacher\b/i')) {
             return $this->restrictedScope($yearId, $contexts);
         }
         $classStmt = $this->db->prepare(
@@ -143,7 +150,7 @@ final class TeacherCurriculumScopeService
             . 'WHERE ayc.status <> \'planning\' AND ay.status <> \'planning\' ORDER BY ay.start_date DESC, c.name'
         );
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-        if (array_intersect([2, 3, 4, 5, 6], array_map('intval', $roleIds))) return $rows;
+        if ($this->hasAcademicLeadershipRole(array_map('intval', $roleIds))) return $rows;
 
         $scopeByYear = [];
         return array_values(array_filter($rows, function (array $row) use ($userId, $roleIds, &$scopeByYear): bool {
@@ -158,5 +165,76 @@ final class TeacherCurriculumScopeService
             }
             return false;
         }));
+    }
+
+    /**
+     * School-wide academic oversight (admin / director / headteacher / deputy).
+     * Matches AcademicAPI::isAcademicLeader() by role name so env-specific
+     * role primary keys cannot demote a leader to a classroom teacher.
+     *
+     * @param list<int|array{id?:int,name?:string}> $rolesOrIds
+     */
+    public function hasAcademicLeadershipRole(array $rolesOrIds): bool
+    {
+        return $this->roleNamesMatch($rolesOrIds, '/admin|director|headteacher|deputy/i');
+    }
+
+    /**
+     * @param list<int|array{id?:int,name?:string}> $rolesOrIds
+     */
+    private function hasNamedRole(array $rolesOrIds, string $pattern): bool
+    {
+        return $this->roleNamesMatch($rolesOrIds, $pattern);
+    }
+
+    /**
+     * @param list<int|array{id?:int,name?:string}> $rolesOrIds
+     */
+    private function roleNamesMatch(array $rolesOrIds, string $pattern): bool
+    {
+        $names = [];
+        $ids = [];
+        foreach ($rolesOrIds as $role) {
+            if (is_array($role)) {
+                $name = trim((string) ($role['name'] ?? ''));
+                if ($name !== '') {
+                    $names[] = $name;
+                }
+                $id = (int) ($role['id'] ?? 0);
+                if ($id > 0) {
+                    $ids[] = $id;
+                }
+                continue;
+            }
+            $id = (int) $role;
+            if ($id > 0) {
+                $ids[] = $id;
+            }
+        }
+        foreach ($names as $name) {
+            if (preg_match($pattern, $name)) {
+                return true;
+            }
+        }
+        $ids = array_values(array_unique($ids));
+        if ($ids === []) {
+            return false;
+        }
+        $cacheKey = implode(',', $ids);
+        if (!isset($this->roleNameCache[$cacheKey])) {
+            $in = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $this->db->prepare("SELECT name FROM roles WHERE id IN ($in)");
+            $stmt->execute($ids);
+            $this->roleNameCache[$cacheKey] = array_map(
+                static fn($name): string => (string) $name,
+                $stmt->fetchAll(PDO::FETCH_COLUMN) ?: []
+            );
+        }
+        foreach ($this->roleNameCache[$cacheKey] as $name) {
+            if (preg_match($pattern, $name)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

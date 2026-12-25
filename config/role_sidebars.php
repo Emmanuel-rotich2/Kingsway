@@ -557,6 +557,7 @@ return [
                 ['label' => 'Student Fund Transfers', 'url' => 'student_fund_transfers'],
                 ['label' => 'Payment Reconciliation', 'url' => 'payment_reconciliation'],
                 ['label' => 'KCB Reconciliation', 'url' => 'kcb_disbursement_reconciliation'],
+                ['label' => 'Bank Accounts', 'url' => 'bank_accounts'],
                 ['label' => 'Unmatched Payments', 'url' => 'unmatched_payments'],
                 ['label' => 'Students with Balance', 'url' => 'students_with_balance'],
                 ['label' => 'Uniform Stock', 'url' => 'manage_uniform_sales'],
@@ -1699,7 +1700,6 @@ return [
             'url' => null,
             'icon' => 'fas fa-university',
             'subitems' => [
-                ['label' => 'Bank Accounts', 'url' => 'bank_accounts'],
                 ['label' => 'Bank Transactions', 'url' => 'bank_transactions'],
                 ['label' => 'M-Pesa Settlements', 'url' => 'mpesa_settlements'],
                 ['label' => 'Reconciliation', 'url' => 'mpesa_reconciliation'],

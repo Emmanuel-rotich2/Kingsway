@@ -66,11 +66,7 @@ class AuthMiddleware
             'payments/kcb-mpesa-express-callback',
             'payments/payhero-callback',
             'payments/mpesa-result',
-            'payments/kcb-validation',
             'payments/kcb-transfer-callback',
-            'payments/kcb-notification',
-            'payments/kcb-account-notification',
-            'payments/kcb-till-notification',
             // KCB Buni canonical IPN paths — the URLs the provider is actually
             // configured to call. Matched as a substring of REQUEST_URI, so the
             // literal path form is required. ControllerRouter remaps these to
@@ -79,7 +75,6 @@ class AuthMiddleware
             'ipn/1.0.0/validation',
             'ipn/1.0.0/till-notification',
             'ipn/1.0.0/account-notification',
-            'payments/bank-webhook',
             // Public, read-only entry points: invitation flags are token-scoped;
             // learner card verification applies its own public/staff view policy.
             'public/setup-invitation',
@@ -176,6 +171,7 @@ class AuthMiddleware
             'ministry/process-scheduled',
             // Protected by KCB_RECONCILIATION_WORKER_SECRET rather than staff JWT.
             'finance/kcb-reconciliation-worker',
+            'finance/kcb-statement-sync-worker',
             'finance/extra-charge-obligations-worker',
             'finance/fee-rollover-sync-worker',
             // Protected by PAYMENT_SWEEP_WORKER_SECRET rather than staff JWT.

@@ -8350,15 +8350,11 @@ window.API = {
 
     // KCB callbacks
     kcbValidation: async (data) =>
-      apiCall("/payments/kcb-validation", "POST", data),
+      apiCall("/ipn/1.0.0/validation", "POST", data),
     kcbTransferCallback: async (data) =>
       apiCall("/payments/kcb-transfer-callback", "POST", data),
     kcbNotification: async (data) =>
-      apiCall("/payments/kcb-notification", "POST", data),
-
-    // Bank webhook
-    bankWebhook: async (data) =>
-      apiCall("/payments/bank-webhook", "POST", data),
+      apiCall("/ipn/1.0.0/account-notification", "POST", data),
 
     // Unmatched M-Pesa payments (for reconciliation)
     getUnmatchedMpesa: async (params = {}) =>
@@ -8426,6 +8422,27 @@ window.API = {
     // Get all bank accounts
     getBankAccounts: async (params = {}) =>
       apiCall("/accounts/bank-accounts", "GET", null, params),
+
+    getBankAccountStatement: async (accountId, params = {}) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/statement`, "GET", null, params),
+
+    recordBankAccountMovement: async (accountId, data = {}) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/movement`, "POST", data),
+
+    recordBankAccountWithdrawal: async (accountId, data = {}) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/withdrawal`, "POST", data),
+
+    queryBankTransaction: async (accountId, reference) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/transaction-query`, "POST", { reference }),
+
+    holdKcbStatementCredit: async (accountId, reference, date) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/hold-credit`, "POST", { reference, date }),
+
+    getBankReconciliations: async (accountId) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/reconciliations`, "GET"),
+
+    signOffBankReconciliation: async (accountId, data = {}) =>
+      apiCall(`/accounts/${accountId}/bank-accounts/reconciliations`, "POST", data),
 
     // Get transactions for a specific bank account (or all if no bankId)
     getBankTransactions: async (bankId = null, params = {}) => {

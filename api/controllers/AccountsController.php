@@ -18,8 +18,8 @@ class AccountsController extends BaseController
     {
         return $this->userHasAny(
             ['finance.view'],
-            [10],
-            ['accountant', 'finance', 'admin', 'director']
+            [3, 4, 10],
+            ['accountant', 'finance', 'admin', 'director', 'school administrator']
         );
     }
 
@@ -30,6 +30,20 @@ class AccountsController extends BaseController
             [10],
             ['accountant', 'finance', 'admin', 'director']
         );
+    }
+
+    private function canAccessBankAccountsPage()
+    {
+        return $this->userHasAny(
+            [],
+            [3, 4],
+            ['director', 'school administrator']
+        );
+    }
+
+    private function canRecordBankMovement()
+    {
+        return $this->canAccessBankAccountsPage();
     }
 
     // GET /api/accounts/bank-accounts
@@ -51,6 +65,142 @@ class AccountsController extends BaseController
 
         $accounts = $result['data']['bank_accounts'] ?? [];
         return $this->success(['bank_accounts' => $accounts]);
+    }
+
+    // GET /api/accounts/{id}/bank-accounts/statement
+    public function getBankAccountsStatement($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canAccessBankAccountsPage()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $result = $this->api->bankAccountStatement((int) $id, $data);
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->error($result['message'] ?? 'Failed to load bank account statement');
+        }
+
+        return $this->success($result['data'] ?? []);
+    }
+
+    // POST /api/accounts/{id}/bank-accounts/transaction-query
+    public function postBankAccountsTransactionQuery($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canAccessBankAccountsPage()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $reference = is_array($data) ? (string) ($data['reference'] ?? '') : '';
+        $result = $this->api->queryBankTransaction((int) $id, $reference);
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->error($result['message'] ?? 'KCB transaction query failed');
+        }
+
+        return $this->success($result['data'] ?? []);
+    }
+
+    // POST /api/accounts/{id}/bank-accounts/hold-credit
+    public function postBankAccountsHoldCredit($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canRecordBankMovement()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $data = is_array($data) ? $data : [];
+        $result = $this->api->holdKcbStatementCredit((int) $id, (string) ($data['reference'] ?? ''), (string) ($data['date'] ?? ''));
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->error($result['message'] ?? 'Could not send the credit to unmatched payments');
+        }
+
+        return $this->success($result['data'] ?? [], $result['message'] ?? 'Sent to unmatched payments');
+    }
+
+    // GET /api/accounts/{id}/bank-accounts/reconciliations
+    public function getBankAccountsReconciliations($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canAccessBankAccountsPage()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $result = $this->api->listReconciliationSignoffs((int) $id);
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->error($result['message'] ?? 'Failed to load reconciliation sign-offs');
+        }
+
+        return $this->success($result['data'] ?? ['signoffs' => []]);
+    }
+
+    // POST /api/accounts/{id}/bank-accounts/reconciliations
+    public function postBankAccountsReconciliations($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canAccessBankAccountsPage()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $result = $this->api->signOffReconciliation((int) $id, is_array($data) ? $data : [], (int) $this->getUserId());
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->unprocessable($result['message'] ?? 'Reconciliation could not be signed off', $result['data'] ?? null);
+        }
+
+        return $this->success($result['data'] ?? [], $result['message'] ?? 'Reconciliation signed off');
+    }
+
+    // POST /api/accounts/{id}/bank-accounts/withdrawal
+    public function postBankAccountsWithdrawal($id = null, $data = [], $segments = [])
+    {
+        $data = is_array($data) ? $data : [];
+        $data['movement_type'] = $data['movement_type'] ?? 'withdrawal';
+        return $this->postBankAccountsMovement($id, $data, $segments);
+    }
+
+    // POST /api/accounts/{id}/bank-accounts/movement
+    public function postBankAccountsMovement($id = null, $data = [], $segments = [])
+    {
+        if (!$this->user) {
+            return $this->unauthorized('Authentication required');
+        }
+        if (!$this->canRecordBankMovement()) {
+            return $this->forbidden('Insufficient permissions');
+        }
+        if (!$id) {
+            return $this->badRequest('Bank account ID required');
+        }
+
+        $result = $this->api->recordBankAccountMovement((int) $id, is_array($data) ? $data : [], (int) $this->getUserId());
+        if (($result['code'] ?? 200) >= 400) {
+            return $this->error($result['message'] ?? 'Failed to record bank movement');
+        }
+
+        return $this->success($result['data'] ?? ['id' => null], $result['message'] ?? 'Bank movement recorded');
     }
 
     // POST /api/accounts/bank-accounts - create/update

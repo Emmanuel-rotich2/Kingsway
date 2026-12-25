@@ -132,6 +132,36 @@ class FinanceAPI extends BaseAPI
         return $this->accountsManager->listBankAccounts();
     }
 
+    public function bankAccountStatement($accountId, array $filters = [])
+    {
+        return $this->accountsManager->bankAccountStatement((int) $accountId, $filters);
+    }
+
+    public function queryBankTransaction($accountId, $reference)
+    {
+        return $this->accountsManager->queryBankTransaction((int) $accountId, (string) $reference);
+    }
+
+    public function holdKcbStatementCredit($accountId, $reference, $date)
+    {
+        return $this->accountsManager->holdKcbStatementCredit((int) $accountId, (string) $reference, (string) $date);
+    }
+
+    public function listReconciliationSignoffs($accountId)
+    {
+        return $this->accountsManager->listReconciliationSignoffs((int) $accountId);
+    }
+
+    public function signOffReconciliation($accountId, array $data, $userId = 0)
+    {
+        return $this->accountsManager->signOffReconciliation((int) $accountId, $data, (int) $userId);
+    }
+
+    public function recordBankAccountMovement($accountId, array $data, $userId = 0)
+    {
+        return $this->accountsManager->recordBankAccountMovement((int) $accountId, $data, (int) $userId);
+    }
+
     public function listFinancialAccounts()
     {
         return $this->accountsManager->listFinancialAccounts();
