@@ -27,9 +27,14 @@ use PDO;
  *             most every DIGEST_MINUTES;
  *   warning   PHP warnings: included in the digest, never SMS.
  *
- * Floods are impossible by design: one alert per problem signature per
- * COOLDOWN_MINUTES, at most SMS_PER_HOUR text messages an hour, and the
- * monitor ignores its own entries so a failed alert cannot loop.
+ * Floods are impossible by design: one run at a time (a slow mail server
+ * must not let the next tick send the same digest again), one alert per
+ * problem signature per COOLDOWN_MINUTES, at most SMS_PER_HOUR text messages
+ * an hour, and the monitor ignores its own entries, including errors logged
+ * while it delivers an alert, so a failed alert cannot loop. When the mail
+ * server fails, email pauses for EMAIL_BACKOFF_MINUTES: the run does not
+ * wait on SMTP again, and the unsent digest and critical alerts are kept and
+ * sent together once the pause ends.
  *
  * Positions and alert history live in a small state file beside the logs
  * (state, not a log). Recent findings are kept there for the system admin
@@ -42,9 +47,12 @@ final class SystemLogMonitorService
     private const COOLDOWN_MINUTES = 30;
     private const DIGEST_MINUTES = 15;
     private const SMS_PER_HOUR = 6;
+    private const EMAIL_BACKOFF_MINUTES = 10;
     private const SPIKE_COUNT = 20;          // same signature this many times in one run = critical
     private const RECENT_KEEP = 50;
     private const STATE_FILE = '.log_monitor_state.json';
+    private const LOCK_FILE = '.log_monitor.lock';
+    private const OWN_ROUTE = '/api/system/log-monitor-worker';
     private const DEVICE_CHECK_SECONDS = 600;   // anomaly sweep cadence
     private const DEVICE_CHECK_CATEGORIES = ['http', 'client', 'audit', 'device'];
 
@@ -64,6 +72,9 @@ final class SystemLogMonitorService
     private $clock;
     private ?PDO $pdo;
     private ?array $recipientsOverride;
+    private ?array $deliveryFailure = null;
+    private int $emailPausedUntil = 0;
+    private int $now = 0;
 
     public function __construct(
         ?string $logDir = null,
@@ -82,8 +93,25 @@ final class SystemLogMonitorService
     /** One monitoring pass. Returns counts for the worker response. */
     public function run(): array
     {
+        $lock = @fopen($this->logDir . '/' . self::LOCK_FILE, 'c');
+        if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
+            if ($lock !== false) fclose($lock);
+            return ['skipped' => 'previous run still in progress', 'findings' => 0, 'problems' => 0, 'sms_sent' => 0, 'emails_sent' => 0];
+        }
+        try {
+            return $this->runLocked();
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    private function runLocked(): array
+    {
         $now = ($this->clock)();
+        $this->now = $now;
         $state = $this->loadState();
+        $this->emailPausedUntil = (int) ($state['email_paused_until'] ?? 0);
         // First time a watched source is covered (fresh install or a newly
         // added journal), seed its offset at end-of-file so history is never
         // replayed as one stale digest. php-errors is exempt: each daily file
@@ -139,7 +167,16 @@ final class SystemLogMonitorService
                     continue;
                 }
                 $state['last_alert'][$key] = $now;
+                $emailed = $sent['email'];
                 $sent = $this->alertCritical($g, $state, $now, $sent);
+                if ($sent['email'] === $emailed) {
+                    // The alert email did not go out; carry it in the digest.
+                    $state['digest'][$key] = [
+                        'severity' => 'critical', 'title' => $g['title'], 'detail' => $g['detail'],
+                        'source' => $g['source'],
+                        'count' => (int) (($state['digest'][$key]['count'] ?? 0) + $g['count']),
+                    ];
+                }
             } else {
                 $state['digest'][$key] = [
                     'severity' => $g['severity'], 'title' => $g['title'], 'detail' => $g['detail'],
@@ -148,16 +185,21 @@ final class SystemLogMonitorService
                 ];
             }
         }
-        if (!empty($state['digest']) && $now - (int) ($state['last_digest'] ?? 0) >= self::DIGEST_MINUTES * 60) {
+        if (!empty($state['digest']) && $now - (int) ($state['last_digest'] ?? 0) >= self::DIGEST_MINUTES * 60
+            && !$this->emailPaused()) {
             if ($this->send('email', 'Kingsway system digest: ' . count($state['digest']) . ' issue(s)', $this->digestBody($state['digest'], $now))) {
                 $sent['email']++;
+                $state['digest'] = [];
+                $state['last_digest'] = $now;
             }
-            $state['digest'] = [];
-            $state['last_digest'] = $now;
         }
+        $state['email_paused_until'] = $this->emailPausedUntil;
 
         $state['recent'] = array_slice($state['recent'] ?? [], -self::RECENT_KEEP);
         $state['last_run'] = $now;
+        if ($this->deliveryFailure !== null) {
+            $state['last_delivery_failure'] = $this->deliveryFailure + ['at' => date('c', $now)];
+        }
         $this->saveState($state);
         return ['findings' => count($findings), 'problems' => count($groups), 'sms_sent' => $sent['sms'], 'emails_sent' => $sent['email']];
     }
@@ -172,6 +214,8 @@ final class SystemLogMonitorService
             'last_run' => $lastRun > 0 ? date('c', $lastRun) : null,
             'running' => $lastRun > 0 && ($now - $lastRun) < 120,
             'pending_digest' => array_values($state['digest'] ?? []),
+            'last_delivery_failure' => $state['last_delivery_failure'] ?? null,
+            'email_paused_until' => (int) ($state['email_paused_until'] ?? 0) > $now ? date('c', (int) $state['email_paused_until']) : null,
             'recent' => array_reverse($state['recent'] ?? []),
         ];
     }
@@ -252,8 +296,9 @@ final class SystemLogMonitorService
         $entry = json_decode($line, true);
         if (is_array($entry)) {
             $type = (string) ($entry['type'] ?? '');
-            if (str_starts_with($type, 'system_log_monitor')) {
-                return null; // never alert on our own entries
+            if (str_starts_with($type, 'system_log_monitor')
+                || str_ends_with((string) ($entry['route'] ?? ''), self::OWN_ROUTE)) {
+                return null; // never alert on our own entries or our own delivery failures
             }
             $level = strtolower((string) ($entry['level'] ?? 'info'));
             $rawMessage = $entry['message'] ?? $entry['error'] ?? $entry['msg'] ?? $type;
@@ -609,13 +654,22 @@ final class SystemLogMonitorService
     {
         $recipients = $this->recipients();
         $list = $channel === 'sms' ? $recipients['phones'] : $recipients['emails'];
-        if ($list === []) {
+        if ($list === [] || ($channel === 'email' && $this->emailPaused())) {
             return false;
         }
         try {
             $ok = (bool) ($this->sender)($channel, $list, $subject, $body);
         } catch (\Throwable $e) {
             $ok = false;
+        }
+        if (!$ok) {
+            $this->deliveryFailure = ['channel' => $channel, 'subject' => mb_substr($subject, 0, 120)];
+            if ($channel === 'email') {
+                $this->emailPausedUntil = $this->now + self::EMAIL_BACKOFF_MINUTES * 60;
+            }
+        }
+        if ($this->sender !== [$this, 'deliver']) {
+            return $ok;
         }
         FileLogger::write('jobs', [
             'type' => 'system_log_monitor_alert', 'channel' => $channel,
@@ -624,14 +678,21 @@ final class SystemLogMonitorService
         return $ok;
     }
 
+    private function emailPaused(): bool
+    {
+        return $this->emailPausedUntil > $this->now;
+    }
+
     /** Default delivery through the existing communications stack. */
     private function deliver(string $channel, array $recipients, string $subject, string $body): bool
     {
-        $mail = Mailer::to($recipients)->via($channel)->category('system_alert')->body($body);
         if ($channel === 'email') {
-            $mail = $mail->subject($subject);
+            // One message to every administrator: one SMTP session, so a slow
+            // mail server costs one timeout per alert, not one per recipient.
+            $db = $this->pdo ?? Database::getInstance()->getConnection();
+            return (new MessageService($db))->sendEmail(array_fill_keys($recipients, ''), $subject, $body);
         }
-        $result = $mail->send();
+        $result = Mailer::to($recipients)->via($channel)->category('system_alert')->body($body)->send();
         $status = strtolower((string) ($result['status'] ?? ''));
         return !in_array($status, ['error', 'unavailable'], true);
     }
