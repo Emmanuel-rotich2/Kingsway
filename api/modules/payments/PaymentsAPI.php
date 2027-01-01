@@ -1377,13 +1377,38 @@ class PaymentsAPI extends BaseAPI
      *
      * @return array{transactionID:string,statusCode:string,statusMessage:string}
      */
-    private function kcbNotificationReply(string $transactionId, string $statusCode, string $statusMessage): array
+    private function kcbNotificationReply(string $transactionId, string $statusCode, string $statusMessage, ?array $tillEnvelope = null): array
     {
+        if (is_array($tillEnvelope)) {
+            $receipt = (string) ($tillEnvelope['requestPayload']['additionalData']['notificationData']['transactionID'] ?? $transactionId);
+
+            return \App\API\Services\payments\KcbTillIpn::acknowledgement($tillEnvelope, $receipt, $statusCode, $statusMessage);
+        }
+
         return [
             'transactionID' => $transactionId,
             'statusCode' => $statusCode,
             'statusMessage' => $statusMessage,
         ];
+    }
+
+    /**
+     * Till IPN names no credited account. Prefer a till or short code KCB did
+     * send; otherwise the payer reference chooses the Buni collection point.
+     */
+    private function tillCollectionPoint(array $notificationData, string $customerReference): string
+    {
+        $router = new \App\API\Services\payments\PaymentRoutingService($this->db);
+        foreach (['tillNumber', 'organizationShortCode'] as $key) {
+            $candidate = trim((string) ($notificationData[$key] ?? ''));
+            if ($candidate !== '' && $router->isConfiguredAccount('kcb_buni', $candidate)) {
+                return $candidate;
+            }
+        }
+
+        $purpose = (new \App\API\Services\payments\ReferenceNormalizer())->purposeFromReference($customerReference) ?: 'fees';
+
+        return (string) ($router->collectionPointForPurpose('kcb_buni', $purpose) ?? '');
     }
     /**
      * Process KCB Bank Transfer Callback
@@ -1674,42 +1699,30 @@ class PaymentsAPI extends BaseAPI
     {
         $rawBody = (string) ($headers['__raw_body'] ?? json_encode($notificationData));
         $verifier = new KcbWebhookVerifier();
+        $tillEnvelope = $channel === 'till' ? $notificationData : null;
         if ($verifier->shouldEnforce() && !$verifier->verify($headers, $rawBody)) {
             \App\API\Services\Logger::legacyError('[PaymentsAPI] Rejected KCB notification with invalid RSA signature.');
             return $this->kcbNotificationReply(
                 (string) ($notificationData['requestId'] ?? ($notificationData['header']['originatorConversationID'] ?? '')),
                 '1',
-                'Invalid callback signature'
+                'Invalid callback signature',
+                $tillEnvelope
             );
         }
-        // Till IPN has a nested envelope; normalize it to the account-IPN
-        // fields in the KCB Validation & IPN specification.
-        $nested = $notificationData['requestPayload']['additionalData']['notificationData'] ?? null;
-        if ($channel === 'till' && !is_array($nested)) {
+        // Till IPN is a nested envelope. KCB does not send creditAccountIdentifier
+        // on this payload; flatten the fields that are present and resolve the
+        // collection point from the payer reference afterwards.
+        $nested = \App\API\Services\payments\KcbTillIpn::notificationData($notificationData);
+        if ($channel === 'till' && $nested === null) {
             return $this->kcbNotificationReply(
                 (string) ($notificationData['header']['originatorConversationID'] ?? ($notificationData['header']['messageID'] ?? '')),
                 '1',
-                'Till notification envelope is required'
+                'Till notification envelope is required',
+                $tillEnvelope
             );
         }
         if ($channel === 'till' && is_array($nested)) {
-            $notificationData = [
-                'transactionReference' => $nested['transactionID'] ?? '',
-                'requestId' => $notificationData['header']['originatorConversationID'] ?? ($notificationData['header']['messageID'] ?? ''),
-                'channelCode' => $notificationData['header']['channelCode'] ?? '',
-                'timestamp' => $notificationData['header']['timeStamp'] ?? '',
-                'transactionAmount' => $nested['transactionAmt'] ?? '0',
-                'currency' => $nested['currency'] ?? 'KES',
-                'customerReference' => $nested['businessKey'] ?? '',
-                'customerName' => trim(($nested['firstName'] ?? '') . ' ' . ($nested['middleName'] ?? '') . ' ' . ($nested['lastName'] ?? '')),
-                'customerMobileNumber' => $nested['debitMSISDN'] ?? '',
-                'balance' => $nested['balance'] ?? '',
-                'narration' => $nested['narration'] ?? '',
-                'creditAccountIdentifier' => $nested['creditAccountIdentifier']
-                    ?? ($notificationData['creditAccountIdentifier'] ?? ''),
-                'organizationShortCode' => '',
-                'tillNumber' => '',
-            ];
+            $notificationData = \App\API\Services\payments\KcbTillIpn::flatten($tillEnvelope ?? $notificationData);
         }
         $signature = $headers['Signature'] ?? $headers['signature'] ?? '';
         (new \App\API\Services\UploadService())->writeFile(
@@ -1739,7 +1752,8 @@ class PaymentsAPI extends BaseAPI
                         return $this->kcbNotificationReply(
                             (string) ($notificationData['requestId'] ?? ''),
                             '1',
-                            $requiredField . ' is required'
+                            $requiredField . ' is required',
+                            $tillEnvelope
                         );
                     }
                 }
@@ -1763,7 +1777,7 @@ class PaymentsAPI extends BaseAPI
             // are treated as provider notifications after amount validation.
             $providerStatus = strtolower(trim((string)($notificationData['transactionStatus'] ?? ($notificationData['status'] ?? ''))));
             if ($providerStatus !== '' && !in_array($providerStatus, ['success', 'successful', 'processed', 'completed', 'confirmed', '0'], true)) {
-                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received');
+                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received', $tillEnvelope);
             }
             if (empty($transactionReference) || empty($customerReference) || $transactionAmount <= 0) {
                 throw new \Exception("Missing required fields: TransRef={$transactionReference}, CustRef={$customerReference}, Amount={$transactionAmount}", self::KCB_REJECTION);
@@ -1774,11 +1788,15 @@ class PaymentsAPI extends BaseAPI
             $stkCredited = $this->db->prepare("SELECT id FROM mpesa_transactions WHERE mpesa_code = ? AND status IN ('processed','reconciled') LIMIT 1");
             $stkCredited->execute([(string) $transactionReference]);
             if ($stkCredited->fetchColumn()) {
-                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received');
+                return $this->kcbNotificationReply((string) $requestId, '0', 'Notification received', $tillEnvelope);
             }
             $creditedAccount = trim((string) ($notificationData['creditAccountIdentifier'] ?? ''));
-            if ($creditedAccount === '') {
-                return $this->kcbNotificationReply((string) $requestId, '1', 'creditAccountIdentifier is required');
+            if ($creditedAccount === '' && $channel === 'till') {
+                $creditedAccount = $this->tillCollectionPoint($notificationData, $customerReference);
+                $notificationData['creditAccountIdentifier'] = $creditedAccount;
+            }
+            if ($creditedAccount === '' && $channel !== 'till') {
+                return $this->kcbNotificationReply((string) $requestId, '1', 'creditAccountIdentifier is required', $tillEnvelope);
             }
             $router = new \App\API\Services\payments\PaymentRoutingService($this->db);
             try {
@@ -1786,7 +1804,8 @@ class PaymentsAPI extends BaseAPI
                 return $this->kcbNotificationReply(
                     (string) $requestId,
                     '0',
-                    'Notification received'
+                    'Notification received',
+                    $tillEnvelope
                 );
             } catch (\Throwable $routingError) {
                 \App\API\Services\Logger::legacyError('[PaymentsAPI] KCB routing error: '.$routingError->getMessage());
@@ -1796,7 +1815,7 @@ class PaymentsAPI extends BaseAPI
                 // retrying, which would leave confirmed money in the bank
                 // with no journal and no automated recovery. Return a
                 // retryable failure so the provider re-delivers.
-                return $this->kcbNotificationReply((string) $requestId, '1', 'Notification could not be processed; provider will retry');
+                return $this->kcbNotificationReply((string) $requestId, '1', 'Notification could not be processed; provider will retry', $tillEnvelope);
             }
         } catch (\Throwable $e) {
             (new \App\API\Services\UploadService())->writeFile(
@@ -1815,13 +1834,15 @@ class PaymentsAPI extends BaseAPI
                 return $this->kcbNotificationReply(
                     (string) ($notificationData['requestId'] ?? 'UNKNOWN'),
                     '0',
-                    'Notification received'
+                    'Notification received',
+                    $tillEnvelope
                 );
             }
             return $this->kcbNotificationReply(
                 (string) ($notificationData['requestId'] ?? 'UNKNOWN'),
                 '1',
-                'Notification could not be processed; provider will retry'
+                'Notification could not be processed; provider will retry',
+                $tillEnvelope
             );
         }
     }

@@ -235,6 +235,29 @@ class PaymentRoutingService
     }
 
     /**
+     * Buni collection point that accepts IPN credits for one purpose.
+     * Till notifications do not name the credited account, so the payer
+     * reference selects fees or transport and this point supplies the ledger.
+     */
+    public function collectionPointForPurpose(string $providerCode, string $purpose): ?string
+    {
+        if (!in_array($purpose, ['fees', 'transport', 'uniforms'], true)) {
+            return null;
+        }
+        $providerId = $this->providerId($providerCode);
+        $routes = ReadReplicaService::qualifiedRef('payment_collection_routes');
+        $stmt = $this->db->prepare(
+            "SELECT account_identifier FROM {$routes}
+              WHERE active=1 AND provider_id=? AND purpose=? AND collection_product='buni'
+              ORDER BY priority ASC, id ASC LIMIT 1"
+        );
+        $stmt->execute([$providerId, $purpose]);
+        $identifier = $stmt->fetchColumn();
+
+        return $identifier !== false && $identifier !== null && $identifier !== '' ? (string) $identifier : null;
+    }
+
+    /**
      * Read-only validation resolution: which ledger should a payment for this
      * reference be credited to, and does it resolve to a known learner?
      *
