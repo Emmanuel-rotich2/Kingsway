@@ -128,6 +128,16 @@
   }
   .kw-compose-btn:hover { background: #a8dbfb; }
   .kw-compose-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .kw-mail-accounts { padding: 0 4px 10px; margin-bottom: 8px; border-bottom: 1px solid var(--kw-border); }
+  .kw-account-switch {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    border: 1px solid var(--kw-border); background: #fff; border-radius: 12px;
+    padding: 8px 12px; text-align: left; cursor: pointer;
+  }
+  .kw-account-switch:hover, .kw-account-switch[aria-expanded="true"] { border-color: var(--kw-accent); }
+  .kw-account-menu { width: 100%; max-height: 360px; overflow-y: auto; padding: 4px; }
+  .kw-account-menu .kw-account { border-radius: 8px; padding: 8px 10px; }
+  .kw-account-menu .kw-account.active { background: #d3e3fd; }
   .kw-nav { display: flex; flex-direction: column; gap: 1px; margin-bottom: 12px; }
   .kw-nav-item {
     display: flex;
@@ -255,19 +265,27 @@
 
   <div class="kw-mail-body">
     <aside class="kw-mail-sidebar" id="mailSidebar">
-      <button type="button" class="kw-compose-btn" id="mailComposeBtn"><i class="fas fa-pen"></i>Compose</button>
-
-      <nav class="kw-nav" id="folderList" aria-label="Folders"></nav>
-
       <div class="kw-mail-accounts">
-        <div class="d-flex align-items-center justify-content-between px-3 pt-2 pb-1">
-          <div>
-            <small class="text-uppercase text-muted" style="letter-spacing:.08em;font-size:.7rem;">Mail accounts</small>
-            <small class="d-block text-muted" style="font-size:.68rem;">Each account has its own staff list. Use its shield to manage who can access that group mailbox.</small>
-          </div>
-          <button type="button" class="kw-account-gear" id="mailAccessBtn" title="Manage mailbox access" style="display:none;"><i class="fas fa-user-shield"></i></button>
+        <div class="d-flex align-items-center justify-content-between px-2 pb-1">
+          <small class="text-uppercase text-muted" style="letter-spacing:.08em;font-size:.7rem;">Mail account</small>
+          <button type="button" class="kw-account-gear" id="mailAccessBtn" title="Manage who can access this mailbox" style="display:none;"><i class="fas fa-user-shield"></i></button>
         </div>
-        <div id="mailboxTabs" role="tablist"></div>
+        <div class="dropdown">
+          <button type="button" class="kw-account-switch" id="mailboxSwitch" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Choose mail account">
+            <span class="kw-avatar" id="mailboxSwitchAvatar">…</span>
+            <span class="kw-account-meta">
+              <strong id="mailboxSwitchLabel">Loading accounts…</strong>
+              <span id="mailboxSwitchEmail"></span>
+            </span>
+            <i class="fas fa-chevron-down text-muted"></i>
+          </button>
+          <div class="dropdown-menu kw-account-menu" id="mailboxTabs" role="listbox"></div>
+        </div>
+      </div>
+
+      <div class="kw-mail-features">
+        <button type="button" class="kw-compose-btn" id="mailComposeBtn"><i class="fas fa-pen"></i>Compose</button>
+        <nav class="kw-nav" id="folderList" aria-label="Folders"></nav>
       </div>
     </aside>
 
@@ -451,19 +469,44 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
-                <p class="small text-muted mb-3">
-                    This list applies only to <strong id="accessMailboxHelpName">this mailbox</strong>. Add each staff member who should access this group account. <strong>Read</strong> lets them view mail,
-                    <strong>Reply</strong> lets them answer existing threads, and <strong>Compose</strong> lets them send new mail.
+                <p class="small text-muted mb-2">
+                    These settings apply only to <strong id="accessMailboxHelpName">this mailbox</strong>. Give access to individual staff, to every holder of a role, or to everyone in a department.
+                    <strong>Read</strong> lets them view mail, <strong>Reply</strong> lets them answer existing threads, and <strong>Compose</strong> lets them send new mail.
+                    A person gets the combined access of all their grants.
                 </p>
-                <div class="input-group input-group-sm mb-2">
-                    <span class="input-group-text"><i class="fas fa-search"></i></span>
-                    <input type="text" class="form-control" id="accessUserSearch" placeholder="Search staff by name or username..." autocomplete="off">
+                <div class="alert alert-info py-2 small mb-3"><i class="fas fa-info-circle me-1"></i>School Administrators always have full access to every mailbox.</div>
+                <ul class="nav nav-tabs mb-3" role="tablist">
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#accessTabStaff" type="button" role="tab"><i class="fas fa-user me-1"></i>Staff <span class="badge bg-secondary" id="accessCountStaff">0</span></button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#accessTabRoles" type="button" role="tab"><i class="fas fa-id-badge me-1"></i>Roles <span class="badge bg-secondary" id="accessCountRoles">0</span></button>
+                    </li>
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#accessTabDepartments" type="button" role="tab"><i class="fas fa-sitemap me-1"></i>Departments <span class="badge bg-secondary" id="accessCountDepartments">0</span></button>
+                    </li>
+                </ul>
+                <div class="tab-content">
+                    <div class="tab-pane fade show active" id="accessTabStaff" role="tabpanel">
+                        <div class="input-group input-group-sm mb-2">
+                            <span class="input-group-text"><i class="fas fa-search"></i></span>
+                            <input type="text" class="form-control" id="accessUserSearch" placeholder="Search staff by name or username..." autocomplete="off">
+                        </div>
+                        <h6 class="text-uppercase text-muted small">Available staff — select to add</h6>
+                        <div id="accessUserResults" class="list-group mb-3" style="max-height:220px;overflow-y:auto;"></div>
+                        <h6 class="text-uppercase text-muted small">Members</h6>
+                        <div id="accessMembersList"></div>
+                        <div id="accessMembersEmpty" class="text-muted small py-3" style="display:none;">No staff are assigned to this mailbox yet. Add staff above, choose their permissions, then save.</div>
+                    </div>
+                    <div class="tab-pane fade" id="accessTabRoles" role="tabpanel">
+                        <p class="small text-muted">Everyone holding a ticked role gets that access, including staff given the role later.</p>
+                        <div id="accessRolesList"></div>
+                    </div>
+                    <div class="tab-pane fade" id="accessTabDepartments" role="tabpanel">
+                        <p class="small text-muted">Everyone currently assigned to a ticked department gets that access; it ends when they leave the department.</p>
+                        <div id="accessDepartmentsList"></div>
+                    </div>
                 </div>
-                <h6 class="text-uppercase text-muted small">Available staff — select to add</h6>
-                <div id="accessUserResults" class="list-group mb-3" style="max-height:220px;overflow-y:auto;"></div>
-                <h6 class="text-uppercase text-muted small">Members</h6>
-                <div id="accessMembersList"></div>
-                <div id="accessMembersEmpty" class="text-muted small py-3" style="display:none;">No staff are assigned to this mailbox yet. Add staff above, choose their permissions, then save.</div>
             </div>
             <div class="modal-footer">
                 <span class="text-muted small me-auto" id="accessStatus"></span>

@@ -2110,6 +2110,57 @@ class CommunicationsController extends BaseController
         }
     }
 
+    // GET /api/communications/mailboxes/{id}/grants
+    public function getMailboxesGrants($id = null, $data = [], $segments = [])
+    {
+        if ($auth = $this->ensureMailboxManagementAccess()) {
+            return $auth;
+        }
+
+        $profileId = (int) ($id ?? ($data['profile_id'] ?? 0));
+        if ($profileId <= 0) {
+            return $this->badRequest('Profile ID required');
+        }
+
+        try {
+            return $this->success([
+                'grants'  => $this->emailProfileService->listGrants($profileId),
+                'options' => $this->emailProfileService->grantOptions(),
+            ], 'Mailbox grants retrieved');
+        } catch (Exception $e) {
+            \App\API\Services\Logger::legacyError('[CommunicationsController] grant list failed: ' . $e->getMessage());
+            return $this->serverError('Mailbox grants could not be retrieved');
+        }
+    }
+
+    // PUT /api/communications/mailboxes/{id}/grants
+    public function putMailboxesGrants($id = null, $data = [], $segments = [])
+    {
+        if ($auth = $this->ensureMailboxManagementAccess()) {
+            return $auth;
+        }
+
+        $profileId = (int) ($id ?? ($data['profile_id'] ?? 0));
+        if ($profileId <= 0) {
+            return $this->badRequest('Profile ID required');
+        }
+
+        try {
+            $grants = $this->emailProfileService->setGrants($profileId, [
+                'roles'       => $data['roles'] ?? [],
+                'departments' => $data['departments'] ?? [],
+            ], (int) $this->getUserId());
+            return $this->success(['grants' => $grants], 'Mailbox access updated');
+        } catch (\InvalidArgumentException $e) {
+            return $this->badRequest($e->getMessage());
+        } catch (\OutOfBoundsException $e) {
+            return $this->notFound('Email profile not found');
+        } catch (Exception $e) {
+            \App\API\Services\Logger::legacyError('[CommunicationsController] grant update failed: ' . $e->getMessage());
+            return $this->serverError('Mailbox access could not be updated');
+        }
+    }
+
     public function getMailboxes($id = null, $data = [], $segments = [])
     {
         $context = $this->mailboxAccessContext();

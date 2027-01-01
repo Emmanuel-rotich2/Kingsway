@@ -23,6 +23,13 @@ class EmailProfileService
 
     public const MAILBOX_GROUP = 'group';
 
+    /**
+     * Roles that never appear as mailbox grantees: System Administrator and
+     * Parent never read school mail, and School Administrator always has full
+     * access to every mailbox.
+     */
+    private const UNGRANTABLE_ROLE_IDS = [2, 4, 73];
+
     private const UPDATABLE_COLUMNS = [
         'label',
         'email_address',
@@ -684,9 +691,240 @@ class EmailProfileService
     }
 
     /**
+     * Role and department grants of a mailbox, with names for the admin UI.
+     *
+     * @return array{roles: array<int, array<string, mixed>>, departments: array<int, array<string, mixed>>}
+     */
+    public function listGrants(int $profileId): array
+    {
+        if (!$this->grantsTableReady()) {
+            return ['roles' => [], 'departments' => []];
+        }
+
+        $stmt = $this->db->prepare('SELECT grantee_type, grantee_id, can_read, can_reply, can_compose FROM comms_email_profile_grants WHERE profile_id = ? ORDER BY grantee_type, grantee_id');
+        $stmt->execute([$profileId]);
+
+        $names = [
+            'role'       => $this->namesById('roles', 'name'),
+            'department' => $this->namesById('departments', 'name'),
+        ];
+        $result = ['roles' => [], 'departments' => []];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $type = (string) $row['grantee_type'];
+            $id = (int) $row['grantee_id'];
+            $result[$type === 'role' ? 'roles' : 'departments'][] = [
+                'id'          => $id,
+                'name'        => $names[$type][$id] ?? (ucfirst($type) . ' #' . $id),
+                'can_read'    => (int) $row['can_read'] === 1,
+                'can_reply'   => (int) $row['can_reply'] === 1,
+                'can_compose' => (int) $row['can_compose'] === 1,
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Roles and departments a School Administrator may grant mailbox access to.
+     */
+    public function grantOptions(): array
+    {
+        $roles = [];
+        foreach ($this->namesById('roles', 'name') as $id => $name) {
+            if (in_array($id, self::UNGRANTABLE_ROLE_IDS, true)) {
+                continue;
+            }
+            $roles[] = ['id' => $id, 'name' => $name];
+        }
+
+        $stmt = $this->db->query("SELECT id, name FROM departments WHERE status = 'active' ORDER BY name");
+        $departments = array_map(
+            static fn (array $row): array => ['id' => (int) $row['id'], 'name' => (string) $row['name']],
+            $stmt->fetchAll(\PDO::FETCH_ASSOC)
+        );
+
+        return ['roles' => $roles, 'departments' => $departments];
+    }
+
+    /**
+     * Replace the role and department grants of a mailbox.
+     *
+     * @param array{roles?: array, departments?: array} $grants
+     */
+    public function setGrants(int $profileId, array $grants, ?int $actorId): array
+    {
+        if ($this->fetchRaw($profileId) === null) {
+            throw new \OutOfBoundsException('Email profile not found.');
+        }
+        if (!$this->grantsTableReady()) {
+            throw new \RuntimeException('Mailbox role and department grants are not available yet.');
+        }
+
+        $options = $this->grantOptions();
+        $valid = [
+            'role'       => array_column($options['roles'], 'id'),
+            'department' => array_column($options['departments'], 'id'),
+        ];
+
+        $rows = [];
+        foreach (['role' => 'roles', 'department' => 'departments'] as $type => $key) {
+            $list = $grants[$key] ?? [];
+            if (!is_array($list)) {
+                throw new \InvalidArgumentException($key . ' must be an array of {id, can_read, can_reply, can_compose}.');
+            }
+            foreach ($list as $grant) {
+                $id = (int) (is_array($grant) ? ($grant['id'] ?? 0) : $grant);
+                if ($id <= 0) {
+                    continue;
+                }
+                if (!in_array($id, $valid[$type], true)) {
+                    throw new \InvalidArgumentException('Mailbox access cannot be granted to ' . $type . ' #' . $id . '.');
+                }
+                $flags = is_array($grant) ? $this->memberFlags($grant) : ['can_read' => 1, 'can_reply' => 1, 'can_compose' => 1];
+                if ($flags['can_reply'] || $flags['can_compose']) {
+                    $flags['can_read'] = 1;
+                }
+                $previous = $rows[$type . ':' . $id] ?? ['can_read' => 0, 'can_reply' => 0, 'can_compose' => 0];
+                $rows[$type . ':' . $id] = [
+                    'type'        => $type,
+                    'id'          => $id,
+                    'can_read'    => ($previous['can_read'] || $flags['can_read']) ? 1 : 0,
+                    'can_reply'   => ($previous['can_reply'] || $flags['can_reply']) ? 1 : 0,
+                    'can_compose' => ($previous['can_compose'] || $flags['can_compose']) ? 1 : 0,
+                ];
+            }
+        }
+
+        try {
+            $this->db->beginTransaction();
+            $this->db->prepare('DELETE FROM comms_email_profile_grants WHERE profile_id = ?')->execute([$profileId]);
+            $insert = $this->db->prepare(
+                'INSERT INTO comms_email_profile_grants (profile_id, grantee_type, grantee_id, can_read, can_reply, can_compose, added_by)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            );
+            foreach ($rows as $row) {
+                $insert->execute([$profileId, $row['type'], $row['id'], $row['can_read'], $row['can_reply'], $row['can_compose'], $actorId]);
+            }
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            \App\API\Services\Logger::legacyError('[EmailProfileService] setGrants failed: ' . $e->getMessage());
+            throw $e;
+        }
+
+        return $this->listGrants($profileId);
+    }
+
+    /**
+     * Current department ids of a user's staff record.
+     *
+     * @return int[]
+     */
+    public function departmentIdsForUser(int $userId): array
+    {
+        $stmt = $this->db->prepare('SELECT person_id FROM users WHERE id = ?');
+        $stmt->execute([$userId]);
+        $personId = $stmt->fetchColumn();
+        if ($personId === false || $personId === null) {
+            return [];
+        }
+
+        $stmt = $this->db->prepare("SELECT id FROM staff WHERE person_id = ? AND deleted_at IS NULL AND status <> 'inactive'");
+        $stmt->execute([(int) $personId]);
+        $staffIds = array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+        if ($staffIds === []) {
+            return [];
+        }
+
+        $placeholders = implode(',', array_fill(0, count($staffIds), '?'));
+        $stmt = $this->db->prepare(
+            "SELECT DISTINCT department_id FROM staff_department_assignments
+              WHERE staff_id IN ({$placeholders})
+                AND (effective_from IS NULL OR effective_from <= CURDATE())
+                AND (effective_to IS NULL OR effective_to >= CURDATE())"
+        );
+        $stmt->execute($staffIds);
+
+        return array_map('intval', $stmt->fetchAll(\PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * Capabilities per mailbox granted to any of the given roles/departments.
+     *
+     * @return array<int, array{can_read:bool, can_reply:bool, can_compose:bool}>
+     */
+    private function groupGrantsFor(array $roleIds, array $departmentIds): array
+    {
+        if (!$this->grantsTableReady()) {
+            return [];
+        }
+
+        $clauses = [];
+        $params = [];
+        foreach (['role' => $roleIds, 'department' => $departmentIds] as $type => $ids) {
+            $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $id): bool => $id > 0)));
+            if ($ids === []) {
+                continue;
+            }
+            $clauses[] = '(grantee_type = ? AND grantee_id IN (' . implode(',', array_fill(0, count($ids), '?')) . '))';
+            $params[] = $type;
+            array_push($params, ...$ids);
+        }
+        if ($clauses === []) {
+            return [];
+        }
+
+        $stmt = $this->db->prepare('SELECT profile_id, can_read, can_reply, can_compose FROM comms_email_profile_grants WHERE ' . implode(' OR ', $clauses));
+        $stmt->execute($params);
+
+        $grants = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $profileId = (int) $row['profile_id'];
+            $current = $grants[$profileId] ?? ['can_read' => false, 'can_reply' => false, 'can_compose' => false];
+            $grants[$profileId] = [
+                'can_read'    => $current['can_read'] || (int) $row['can_read'] === 1,
+                'can_reply'   => $current['can_reply'] || (int) $row['can_reply'] === 1,
+                'can_compose' => $current['can_compose'] || (int) $row['can_compose'] === 1,
+            ];
+        }
+
+        return $grants;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function grantsTableReady(): bool
+    {
+        static $ready = null;
+        if ($ready !== null) {
+            return $ready;
+        }
+
+        $stmt = $this->db->query("SHOW TABLES LIKE 'comms_email_profile_grants'");
+        $ready = (bool) $stmt->fetchColumn();
+
+        return $ready;
+    }
+
+    private function namesById(string $table, string $column): array
+    {
+        $stmt = $this->db->query("SELECT id, {$column} FROM {$table} ORDER BY {$column}");
+        $names = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $names[(int) $row['id']] = (string) $row[$column];
+        }
+
+        return $names;
+    }
+
+    /**
      * Mailboxes a staff user may open in the mail client, with the access level
      * each grant provides. The School Administrator sees every mailbox with
-     * full access; ordinary staff need an explicit per-mailbox membership.
+     * full access; other staff get the union of their individual, role and
+     * department grants.
      * Personal mailbox ownership remains an implicit grant.
      *
      * @return array<int, array<string, mixed>>
@@ -713,6 +951,8 @@ class EmailProfileService
                 ];
             }
 
+            $grants = $isSchoolAdmin ? [] : $this->groupGrantsFor($roleIds, $this->departmentIdsForUser($userId));
+
             $visible = [];
             foreach ($this->listProfiles() as $profile) {
                 $isActive = (int) ($profile['is_active'] ?? 0) === 1;
@@ -730,12 +970,17 @@ class EmailProfileService
 
                 if ($isSchoolAdmin || $isOwner) {
                     $capabilities = ['can_read' => true, 'can_reply' => true, 'can_compose' => true];
-                } elseif (isset($pivot[$profileId])) {
-                    $capabilities = [
-                        'can_read'    => $pivot[$profileId]['can_read'],
-                        'can_reply'   => $pivot[$profileId]['can_reply'],
-                        'can_compose' => $pivot[$profileId]['can_compose'],
-                    ];
+                } else {
+                    foreach ([$pivot[$profileId] ?? null, $grants[$profileId] ?? null] as $grant) {
+                        if ($grant === null) {
+                            continue;
+                        }
+                        $capabilities = [
+                            'can_read'    => ($capabilities['can_read'] ?? false) || $grant['can_read'],
+                            'can_reply'   => ($capabilities['can_reply'] ?? false) || $grant['can_reply'],
+                            'can_compose' => ($capabilities['can_compose'] ?? false) || $grant['can_compose'],
+                        ];
+                    }
                 }
 
                 if ($capabilities === null) {
