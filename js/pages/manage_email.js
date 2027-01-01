@@ -30,6 +30,8 @@
     canManageAccess: false,
     accessMailbox: null,
     accessMembers: [],
+    accessGrants: { roles: new Map(), departments: new Map() },
+    accessGrantOptions: { roles: [], departments: [] },
     accessSearchCache: {},
     accessSearchTimer: null,
     realtimeMailTimer: null,
@@ -76,7 +78,11 @@
     },
 
     initials(value) {
-      const parts = String(value || "?").trim().split(/\s+/).filter(Boolean);
+      const parts = String(value || "?")
+        .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
       if (!parts.length) return "?";
       if (parts.length === 1) return parts[0].charAt(0).toUpperCase();
       return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
@@ -182,17 +188,27 @@
       });
       document.getElementById("mailboxTabs")?.addEventListener("click", (e) => {
         const gear = e.target.closest("[data-mailbox-gear]");
+        const switchBtn = document.getElementById("mailboxSwitch");
         if (gear) {
           e.stopPropagation();
+          if (switchBtn) bootstrap.Dropdown.getOrCreateInstance(switchBtn).hide();
           const mb = self.mailboxes.find((m) => String(m.id) === String(gear.getAttribute("data-mailbox-gear")));
           if (mb) self.openAccessModal(mb);
           return;
         }
         const btn = e.target.closest("[data-mailbox-id]");
         if (btn) {
+          if (switchBtn) bootstrap.Dropdown.getOrCreateInstance(switchBtn).hide();
           self.selectMailbox(btn.getAttribute("data-mailbox-id"));
           document.getElementById("mailboxes-root")?.classList.remove("sidebar-open");
         }
+      });
+      document.getElementById("mailboxTabs")?.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const item = e.target.closest("[data-mailbox-id]");
+        if (!item || e.target.closest("[data-mailbox-gear]")) return;
+        e.preventDefault();
+        item.click();
       });
       this.on("mailSidebarToggle", "click", () => {
         document.getElementById("mailboxes-root")?.classList.toggle("sidebar-open");
@@ -295,6 +311,13 @@
           self.renderAccessMembers();
         }
       });
+      ["roles", "departments"].forEach((kind) => {
+        const listId = kind === "roles" ? "accessRolesList" : "accessDepartmentsList";
+        document.getElementById(listId)?.addEventListener("change", (e) => {
+          const cb = e.target.closest("[data-grant-flag]");
+          if (cb) self.updateGrant(kind, Number(cb.getAttribute("data-grant-id")), cb.getAttribute("data-grant-flag"), cb.checked);
+        });
+      });
       this.on("accessSaveBtn", "click", () => self.saveAccess());
       document.getElementById("mailboxAccessModal")?.addEventListener("hidden.bs.modal", () => {
         self.accessMailbox = null;
@@ -325,8 +348,84 @@
         '<div class="text-muted small py-3">Loading members…</div>';
       document.getElementById("accessMembersEmpty").style.display = "none";
       document.getElementById("accessStatus").textContent = "";
+      this.accessGrants = { roles: new Map(), departments: new Map() };
+      document.getElementById("accessRolesList").innerHTML =
+        '<div class="text-muted small py-3">Loading roles…</div>';
+      document.getElementById("accessDepartmentsList").innerHTML =
+        '<div class="text-muted small py-3">Loading departments…</div>';
       bootstrap.Modal.getOrCreateInstance(document.getElementById("mailboxAccessModal")).show();
-      await this.loadAccessMembers(mailbox.id);
+      await Promise.all([this.loadAccessMembers(mailbox.id), this.loadAccessGrants(mailbox.id)]);
+    },
+
+    async loadAccessGrants(profileId) {
+      try {
+        const res = await window.API.communications.getMailboxGrants(profileId);
+        this.accessGrantOptions = {
+          roles: res?.options?.roles || [],
+          departments: res?.options?.departments || [],
+        };
+        ["roles", "departments"].forEach((kind) => {
+          (res?.grants?.[kind] || []).forEach((g) => {
+            this.accessGrants[kind].set(Number(g.id), {
+              can_read: !!g.can_read,
+              can_reply: !!g.can_reply,
+              can_compose: !!g.can_compose,
+            });
+          });
+        });
+      } catch (e) {
+        const message = `<div class="text-danger small py-3">${this.esc(e?.message || "Grants could not be loaded.")}</div>`;
+        document.getElementById("accessRolesList").innerHTML = message;
+        document.getElementById("accessDepartmentsList").innerHTML = message;
+        return;
+      }
+      this.renderGrants("roles");
+      this.renderGrants("departments");
+    },
+
+    renderGrants(kind) {
+      const list = document.getElementById(kind === "roles" ? "accessRolesList" : "accessDepartmentsList");
+      const options = this.accessGrantOptions[kind] || [];
+      const countEl = document.getElementById(kind === "roles" ? "accessCountRoles" : "accessCountDepartments");
+      if (countEl) countEl.textContent = String(this.accessGrants[kind].size);
+      if (!options.length) {
+        list.innerHTML = `<div class="text-muted small py-3">No ${kind} are available.</div>`;
+        return;
+      }
+      const flags = [["can_read", "Read"], ["can_reply", "Reply"], ["can_compose", "Compose"]];
+      list.innerHTML = `<div class="table-responsive"><table class="table table-sm align-middle mb-0">
+        <thead class="table-light"><tr><th>${kind === "roles" ? "Role" : "Department"}</th>${flags.map(([, label]) => `<th class="text-center" style="width:90px;">${label}</th>`).join("")}</tr></thead>
+        <tbody>${options.map((opt) => {
+          const id = Number(opt.id);
+          const grant = this.accessGrants[kind].get(id) || {};
+          return `<tr${this.accessGrants[kind].has(id) ? ' class="table-primary"' : ""}>
+            <td class="small fw-semibold">${this.esc(opt.name)}</td>
+            ${flags.map(([flag, label]) => `<td class="text-center">
+              <input class="form-check-input" type="checkbox" aria-label="${this.esc(label + " — " + opt.name)}" data-grant-id="${id}" data-grant-flag="${flag}" ${grant[flag] ? "checked" : ""}>
+            </td>`).join("")}
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+    },
+
+    updateGrant(kind, id, flag, checked) {
+      const grant = { ...(this.accessGrants[kind].get(id) || { can_read: false, can_reply: false, can_compose: false }) };
+      grant[flag] = checked;
+      if (checked && flag !== "can_read") grant.can_read = true;
+      if (!checked && flag === "can_read") { grant.can_reply = false; grant.can_compose = false; }
+      if (grant.can_read || grant.can_reply || grant.can_compose) this.accessGrants[kind].set(id, grant);
+      else this.accessGrants[kind].delete(id);
+      this.renderGrants(kind);
+    },
+
+    collectGrants() {
+      const toList = (map) => Array.from(map.entries()).map(([id, g]) => ({
+        id,
+        can_read: !!g.can_read,
+        can_reply: !!g.can_reply,
+        can_compose: !!g.can_compose,
+      }));
+      return { roles: toList(this.accessGrants.roles), departments: toList(this.accessGrants.departments) };
     },
 
     async loadAccessMembers(profileId) {
@@ -354,6 +453,8 @@
     renderAccessMembers() {
       const list = document.getElementById("accessMembersList");
       const empty = document.getElementById("accessMembersEmpty");
+      const countEl = document.getElementById("accessCountStaff");
+      if (countEl) countEl.textContent = String(this.accessMembers.length);
       if (!this.accessMembers.length) {
         list.innerHTML = "";
         empty.style.display = "";
@@ -469,6 +570,7 @@
       document.getElementById("accessStatus").textContent = "Saving…";
       try {
         await window.API.communications.setMailboxMembers(this.accessMailbox.id, this.collectAccessMembers());
+        await window.API.communications.setMailboxGrants(this.accessMailbox.id, this.collectGrants());
         document.getElementById("accessStatus").textContent = "";
         bootstrap.Modal.getOrCreateInstance(document.getElementById("mailboxAccessModal")).hide();
         showNotification("Mailbox access updated", "success");
@@ -498,6 +600,7 @@
       if (accessBtn) accessBtn.style.display = this.canManageAccess ? "" : "none";
       if (!this.mailboxes.length) {
         root.innerHTML = '<div class="text-muted small px-3 py-2">No mailboxes are assigned to your role. Contact the School Administrator.</div>';
+        this.renderMailboxSwitch(null);
         document.getElementById("folderList").innerHTML = "";
         document.getElementById("mailComposeBtn").disabled = true;
         return;
@@ -525,7 +628,7 @@
         const gear = this.canManageAccess
           ? `<button type="button" class="kw-account-gear" data-mailbox-gear="${this.esc(m.id)}" title="Manage access"><i class="fas fa-user-shield"></i></button>`
           : (m.can_send === false ? '<i class="fas fa-lock text-muted" title="Read-only" style="font-size:.72rem;"></i>' : "");
-        return `<div class="kw-nav-item kw-account${active}" role="tab" tabindex="0" data-mailbox-id="${this.esc(m.id)}" title="${email}">
+        return `<div class="kw-nav-item kw-account${active}" role="option" aria-selected="${active ? "true" : "false"}" tabindex="0" data-mailbox-id="${this.esc(m.id)}" title="${email}">
           <span class="kw-avatar">${this.esc(this.initials(m.label || m.display_name || "Mailbox"))}</span>
           <span class="kw-account-meta">
             <strong>${label}${setup}${owner}</strong>
@@ -534,6 +637,24 @@
           ${gear}
         </div>`;
       }).join("");
+      this.renderMailboxSwitch(this.activeMailbox);
+    },
+
+    renderMailboxSwitch(mailbox) {
+      const label = document.getElementById("mailboxSwitchLabel");
+      const email = document.getElementById("mailboxSwitchEmail");
+      const avatar = document.getElementById("mailboxSwitchAvatar");
+      if (!label) return;
+      if (!mailbox) {
+        label.textContent = this.mailboxes.length ? "Choose a mail account" : "No mail accounts";
+        email.textContent = this.mailboxes.length ? `${this.mailboxes.length} accounts` : "";
+        avatar.textContent = "?";
+        return;
+      }
+      const name = mailbox.label || mailbox.display_name || "Mailbox";
+      label.textContent = name;
+      email.textContent = mailbox.email_address || "";
+      avatar.textContent = this.initials(name);
     },
 
     selectMailbox(mailboxId) {
