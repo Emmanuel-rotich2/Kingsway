@@ -408,12 +408,12 @@
     ?>
 
     <!-- Quick Actions Floating Button (Mobile) -->
-    <div class="d-lg-none position-fixed bottom-0 end-0 p-3" style="z-index: 1030;">
+    <div class="d-lg-none position-fixed bottom-0 start-0 p-3" style="z-index: 1030;">
         <div class="dropdown dropup">
-            <button class="btn btn-primary btn-lg rounded-circle shadow" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+            <button class="btn btn-primary btn-lg rounded-circle shadow" type="button" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Quick actions">
                 <i class="bi bi-plus-lg"></i>
             </button>
-            <ul class="dropdown-menu dropdown-menu-end mb-2">
+            <ul class="dropdown-menu mb-2">
                 <li><a class="dropdown-item" href="home.php?route=manage_students_admissions"><i class="bi bi-person-plus me-2"></i>New Admission</a></li>
                 <li><a class="dropdown-item" href="home.php?route=manage_announcements"><i class="bi bi-megaphone me-2"></i>New Announcement</a></li>
                 <li><a class="dropdown-item" href="home.php?route=view_attendance"><i class="bi bi-clipboard-check me-2"></i>Attendance</a></li>

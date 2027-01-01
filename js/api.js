@@ -6160,6 +6160,10 @@ window.API = {
       apiCall(`/communications/mailboxes/${profileId}/members`, "GET", null, params),
     setMailboxMembers: async (profileId, members) =>
       apiCall(`/communications/mailboxes/${profileId}/members`, "PUT", { members }),
+    getMailboxGrants: async (profileId) =>
+      apiCall(`/communications/mailboxes/${profileId}/grants`, "GET"),
+    setMailboxGrants: async (profileId, grants) =>
+      apiCall(`/communications/mailboxes/${profileId}/grants`, "PUT", grants),
     getMailboxFolders: async (profileId) =>
       apiCall(`/communications/mailboxes/${profileId}/folders`, "GET"),
     getMailboxMessages: async (profileId, params = {}, options = {}) =>
